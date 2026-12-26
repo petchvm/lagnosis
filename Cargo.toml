@@ -1,0 +1,40 @@
+[package]
+name = "lagnosis"
+version = "0.3.0"
+edition = "2021"
+description = "Finds out why your Wi-Fi lags, and what you can do about it"
+repository = "https://github.com/petchvm/lagnosis"
+license = "MIT"
+publish = false
+
+# 0.59 links through prebuilt import libraries. Newer releases use raw-dylib,
+# which needs extra binutils that the windows-gnu Rust toolchain does not ship.
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
