@@ -1,6 +1,6 @@
 [package]
 name = "lagnosis"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Diagnoses Wi-Fi lag and ping spikes on Windows"
 repository = "https://github.com/petchvm/lagnosis"

@@ -63,15 +63,19 @@ pub fn run(
     let mut mhz = client.frequency(id).ok();
     let mut loads = Vec::new();
     let mut nearby: Option<Nearby> = None;
+    let mut list_error = None;
     let mut look = || {
         signals.extend(client.signal(id));
-        if let Ok(seen) = client.nearby(id) {
-            let nearby = nearby.get_or_insert_default();
-            nearby.uses_80211k |= seen.router_uses_80211k;
-            mhz = Some(seen.mhz);
-            loads.extend(seen.busy);
-            let heard = seen.far.iter().filter_map(|t| t.duration_since(clock).ok());
-            nearby.away.extend(heard.map(|t| t.as_secs_f32()));
+        match client.nearby(id) {
+            Ok(seen) => {
+                let nearby = nearby.get_or_insert_default();
+                nearby.uses_80211k |= seen.router_uses_80211k;
+                mhz = Some(seen.mhz);
+                loads.extend(seen.busy);
+                let heard = seen.far.iter().filter_map(|t| t.duration_since(clock).ok());
+                nearby.away.extend(heard.map(|t| t.as_secs_f32()));
+            }
+            Err(e) => list_error = Some(e.code),
         }
     };
 
@@ -134,6 +138,7 @@ pub fn run(
             .collect(),
         disconnected: events.iter().any(|(_, e)| *e == Event::Disconnected),
         nearby,
+        list_error,
         signal: signals
             .iter()
             .sum::<i32>()

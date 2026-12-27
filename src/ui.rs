@@ -1612,4 +1612,11 @@ mod tests {
         }
         look.delete_fonts();
     }
+
+    #[test]
+    fn tweaks_have_the_same_name_everywhere() {
+        for (tweak, label, _) in TWEAKS {
+            assert_eq!(label.replace('&', ""), tweak.name());
+        }
+    }
 }

@@ -22,6 +22,15 @@ impl Tweak {
         Tweak::StreamingMode,
     ];
 
+    /// What the tweak is called in Settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tweak::Autoconfig => "Stop autoconfig",
+            Tweak::BackgroundScan => "Stop background scans",
+            Tweak::StreamingMode => "Streaming mode",
+        }
+    }
+
     /// The value Windows reports for the setting while the tweak is in effect.
     pub fn active_value(self) -> bool {
         match self {

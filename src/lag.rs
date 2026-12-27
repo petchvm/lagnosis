@@ -27,6 +27,8 @@ const WEAK: i32 = -70;
 /// On a channel that is busy for more of the time than this, even a strong
 /// signal doesn't guarantee quick replies.
 const CROWDED: f32 = 0.5;
+/// The Windows error that stands for missing location access.
+const ACCESS_DENIED: u32 = 5;
 /// This many bytes received or sent in a check may cause lag by themselves.
 /// That is about 5 Mbit/s down and 1 Mbit/s up.
 const HEAVY: [u64; 2] = [40_000_000, 8_000_000];
@@ -43,6 +45,8 @@ pub struct Recording {
     pub disconnected: bool,
     /// `None` if Windows kept the list of nearby networks from us.
     pub nearby: Option<Nearby>,
+    /// The last Windows error we got instead of that list.
+    pub list_error: Option<u32>,
     /// Average signal strength in dBm.
     pub signal: Option<i32>,
     /// The middle of the card's channel.
@@ -473,8 +477,10 @@ pub struct Verdict {
     pub every: Option<f32>,
     /// What changed since the check before, in words.
     change: Option<String>,
-    /// How many checks in a row before this one ended the same way.
-    repeats: usize,
+    /// What the checks before this one suggested, if they ended the same way.
+    tried: Vec<&'static str>,
+    /// Whether this check or one before it ran without any tweaks.
+    without_tweaks: bool,
     seen: Recording,
 }
 
@@ -517,7 +523,8 @@ impl Verdict {
             explained: 0,
             every: interval(&bursts),
             change: None,
-            repeats: 0,
+            tried: Vec::new(),
+            without_tweaks: !any_active(&seen.settings),
             seen,
         };
         verdict.cause = if verdict.seen.disconnected {
@@ -554,7 +561,10 @@ impl Verdict {
     /// The likeliest reason for bad Wi-Fi when it isn't a scan.
     fn blame_wifi(&self) -> Cause {
         let r = &self.seen;
-        if self.every.is_some() && r.nearby.is_none() {
+        // With autoconfig off, Windows may stop updating that list. It then says
+        // nothing about where the card was.
+        let hidden = r.nearby.is_none() || active(&r.settings, Tweak::Autoconfig);
+        if self.every.is_some() && hidden {
             Cause::CardOrRouter
         } else if self.every.is_some() {
             Cause::RouterOrDevice
@@ -616,8 +626,10 @@ impl Verdict {
             };
         }
         if self.cause == before.cause && !better {
-            self.repeats = before.repeats + 1;
+            self.tried = before.tried.clone();
+            self.tried.push(before.next_step());
         }
+        self.without_tweaks |= before.without_tweaks;
         self
     }
 
@@ -785,7 +797,8 @@ impl Verdict {
     /// help, so the next idea follows.
     pub fn next_step(&self) -> &'static str {
         let steps = self.steps();
-        steps[self.repeats.min(steps.len() - 1)]
+        let new = steps.iter().find(|step| !self.tried.contains(step));
+        new.or(steps.last()).expect("there is always a step")
     }
 
     /// The most promising first.
@@ -796,6 +809,10 @@ impl Verdict {
         const RESTART: &str = "Restart the router, then check again.";
         const LOCATION: &str = "Let desktop apps use your location in Windows Settings (Privacy \
              & security, Location), then check again. Windows hides what your card does otherwise.";
+        const HIDING: &str = "Your tweaks are on. Turn them off in Settings, then check again. \
+             With Stop autoconfig on, Windows can hide what your Wi-Fi card does.";
+        const TWEAKS: &str = "Your tweaks are on. Turn them off in Settings, then check again. \
+             That shows whether they help or hurt.";
         const FASTER_BAND: &str = "Switch to your router's 5 GHz network, then check again.";
         const PREFER_BAND: &str = "If both bands share one name, set Preferred Band to 5 GHz in \
              Device Manager, in the advanced settings of your Wi-Fi card.";
@@ -803,10 +820,17 @@ impl Verdict {
              again.";
 
         let r = &self.seen;
+        let hiding = active(&r.settings, Tweak::Autoconfig);
+        // Autoconfig may be the only reason why the list is missing.
+        let denied = r.nearby.is_none() && (!hiding || r.list_error == Some(ACCESS_DENIED));
+        let these = |steps: &[(bool, &'static str)]| {
+            let fitting = steps.iter().filter(|(fits, _)| *fits);
+            fitting.map(|(_, step)| *step).collect()
+        };
         match self.cause {
             Cause::NoLag => {
                 let mut steps = vec!["If a game still lags, look at its server or at your PC."];
-                if Tweak::ALL.into_iter().any(|t| active(&r.settings, t)) {
+                if any_active(&r.settings) {
                     steps.push(
                         "To see whether you still need your tweaks, turn them off in Settings and \
                          check again.",
@@ -860,11 +884,15 @@ impl Verdict {
                 }
                 steps
             }
-            Cause::CardOrRouter => vec![
-                LOCATION,
-                "Turn off mesh or roaming for this PC in the router's app, then check again.",
-                DRIVER,
-            ],
+            Cause::CardOrRouter => these(&[
+                (hiding, HIDING),
+                (denied, LOCATION),
+                (
+                    true,
+                    "Turn off mesh or roaming for this PC in the router's app, then check again.",
+                ),
+                (true, DRIVER),
+            ]),
             Cause::RouterOrDevice => vec![
                 "Restart the router and update its software, then check again.",
                 "Look for a device in your network that downloads or uploads at that pace.",
@@ -891,19 +919,24 @@ impl Verdict {
                 DRIVER,
             ],
             Cause::Unclear => {
-                let mut steps = vec![
-                    "Pause downloads on your other devices, then check again.",
-                    "Restart the router and install the newest Wi-Fi driver, then check again.",
-                ];
-                if self.wifi.is_some_and(|wifi| wifi.rating < Rating::Poor) {
-                    steps.insert(
-                        0,
+                let slight = self.wifi.is_some_and(|wifi| wifi.rating < Rating::Poor);
+                these(&[
+                    (
+                        slight,
                         "Check again while a game lags. A hiccup now and then is normal on Wi-Fi.",
-                    );
-                } else if r.nearby.is_none() {
-                    steps.insert(0, LOCATION);
-                }
-                steps
+                    ),
+                    (hiding, HIDING),
+                    (!hiding && !self.without_tweaks, TWEAKS),
+                    (denied && !slight, LOCATION),
+                    (
+                        true,
+                        "Pause downloads on your other devices, then check again.",
+                    ),
+                    (
+                        true,
+                        "Restart the router and install the newest Wi-Fi driver, then check again.",
+                    ),
+                ])
             }
             Cause::Internet => vec![
                 "Pause downloads, uploads and cloud backups on all your devices, then check again.",
@@ -931,19 +964,25 @@ impl Verdict {
             Some(part) => format!("{name}: {:?}, {part}", part.rating),
             None => format!("{name}: no answer"),
         };
-        let pinged = |name: &str, pings: &[Ping]| {
-            let replies = Replies::to(pings);
+        let pinged = |name: &str, replies: &Replies, limit: f32| {
+            let Some(slowest) = replies.ms.last() else {
+                return format!("{name}: {} pings, no reply", replies.pings);
+            };
             format!(
-                "{name}: {} pings, quick {:.0} ms, usual {:.0} ms, slowest {:.0} ms, {} over \
-                 {LATE:.0} ms, {} over {FAR:.0} ms, {} lost",
+                "{name}: {} pings, quick {:.0} ms, usual {:.0} ms, slowest {slowest:.0} ms, {} \
+                 late (over {limit:.0} ms), {} over {FAR:.0} ms, {} lost",
                 replies.pings,
                 replies.quick(),
                 replies.usual(),
-                replies.ms.last().unwrap_or(&0.0),
-                replies.later_than(LATE),
+                replies.later_than(limit),
                 replies.later_than(FAR),
                 replies.lost()
             )
+        };
+        let router = from_router(&r.pings);
+        let server = |name: &str, pings: &[Ping]| {
+            let replies = Replies::to(pings);
+            pinged(name, &replies, late_from(&replies, &router))
         };
         let say = |value: Option<bool>, yes: &str, no: &str| {
             value
@@ -951,7 +990,6 @@ impl Verdict {
                 .to_owned()
         };
         let known = |value: Option<String>| value.unwrap_or("unknown".into());
-        let [autoconfig, scan, streaming] = r.settings.map(|on| say(on, "on", "off"));
         let megabytes = |bytes: u64| format!("{:.1} MB", bytes as f32 / 1e6);
         let steps: Vec<_> = self
             .steps()
@@ -969,11 +1007,19 @@ impl Verdict {
             rated("Wi-Fi", self.wifi),
             rated("Internet", self.internet) + "\n",
             format!("Wi-Fi card: {card}"),
-            pinged("Router", &r.pings),
-            pinged("1.1.1.1", &r.internet[0]),
-            pinged("8.8.8.8", &r.internet[1]),
+            pinged("Router", &Replies::to(&r.pings), LATE),
+            server("1.1.1.1", &r.internet[0]),
+            server("8.8.8.8", &r.internet[1]),
             format!("Bursts of lag: {}", self.bursts),
             format!("Scans through Windows: {}", r.windows_scans.len()),
+            format!(
+                "Nearby networks: {}",
+                match (&r.nearby, r.list_error) {
+                    (Some(_), _) => "visible".into(),
+                    (None, Some(code)) => format!("hidden, Windows error {code}"),
+                    (None, None) => "unknown".into(),
+                }
+            ),
             format!(
                 "Signal: {}",
                 known(r.signal.map(|dbm| format!("{dbm} dBm")))
@@ -1001,7 +1047,7 @@ impl Verdict {
                     format!("{} down, {} up", megabytes(down), megabytes(up))
                 }))
             ),
-            format!("Autoconfig {autoconfig}, background scan {scan}, streaming mode {streaming}"),
+            format!("Active tweaks: {}", tweaks(&r.settings)),
         ]
         .join("\n")
     }
@@ -1009,6 +1055,33 @@ impl Verdict {
 
 fn active(settings: &[Option<bool>; 3], tweak: Tweak) -> bool {
     settings[tweak as usize] == Some(tweak.active_value())
+}
+
+fn any_active(settings: &[Option<bool>; 3]) -> bool {
+    Tweak::ALL.into_iter().any(|tweak| active(settings, tweak))
+}
+
+/// The active tweaks by their names in Settings, and which ones are unknown.
+fn tweaks(settings: &[Option<bool>; 3]) -> String {
+    let those = |state: Option<bool>| {
+        let names: Vec<_> = Tweak::ALL
+            .into_iter()
+            .filter(|&t| settings[t as usize].map(|on| on == t.active_value()) == state)
+            .map(Tweak::name)
+            .collect();
+        names.join(", ")
+    };
+    let (on, off, unknown) = (those(Some(true)), those(Some(false)), those(None));
+    let on = match (on.is_empty(), off.is_empty()) {
+        (true, true) => return "unknown".into(),
+        (true, false) => "none".into(),
+        _ => on,
+    };
+    if unknown.is_empty() {
+        on
+    } else {
+        format!("{on} (unknown: {unknown})")
+    }
 }
 
 /// Start and end of a stretch of lag.
@@ -1779,16 +1852,146 @@ mod tests {
             "\n- Press Fix it.",
             "\nWi-Fi: Poor, 2 ms, 5.5% late, 0% lost\nInternet: Good, 20 ms, ",
             "\nWi-Fi card: Some card\nRouter: 1625 pings, quick 2 ms, usual 2 ms, slowest 114 ms, ",
+            " late (over 25 ms), ",
             "\n1.1.1.1: 325 pings, quick 20 ms, usual 20 ms, ",
-            "\nBursts of lag: 1\nScans through Windows: 1\nSignal: -60 dBm\nChannel: 5200 MHz\n",
+            " late (over 50 ms), ",
+            "\nScans through Windows: 1\nNearby networks: visible\nSignal: -60 dBm\nChannel: 5200 MHz\n",
             "\nChannel busy: 42%\nRouter uses 802.11k: no\nWi-Fi power saving: 0 of 3, plugged in\n",
             "\nThis PC's own traffic: 1.2 MB down, 0.3 MB up\n",
-            "\nAutoconfig on, background scan on, streaming mode off",
+            "\nBursts of lag: 1\n",
+            "\nActive tweaks: none",
         ] {
             assert!(text.contains(part), "no {part:?} in:\n{text}");
         }
         let text = Verdict::of(Recording::default()).report("Some card");
-        assert!(text.contains("\nSignal: unknown\nChannel: unknown\nChannel busy: unknown\n"));
+        for part in [
+            "\nRouter: 0 pings, no reply\n",
+            "\nNearby networks: unknown\n",
+            "\nSignal: unknown\nChannel: unknown\nChannel busy: unknown\n",
+            "\nActive tweaks: unknown",
+        ] {
+            assert!(text.contains(part), "no {part:?} in:\n{text}");
+        }
+    }
+
+    /// Someone checked with two tweaks on, thought they were off, and was only
+    /// told to allow location access.
+    #[test]
+    fn unexplained_lag_with_tweaks_on() {
+        const AUTOCONFIG_OFF: [Option<bool>; 3] = [Some(false), Some(false), Some(false)];
+        let check = |settings, list_error: Option<u32>| {
+            let mut r = bad_wifi();
+            r.settings = settings;
+            if list_error.is_some() {
+                (r.nearby, r.list_error) = (None, list_error);
+            }
+            Verdict::of(r)
+        };
+        let all = |v: &Verdict| v.steps().join("\n");
+
+        let first = check(AUTOCONFIG_OFF, Some(ACCESS_DENIED));
+        assert_eq!(first.cause, Cause::Unclear);
+        assert!(first.next_step().contains("With Stop autoconfig on"));
+        assert!(all(&first).contains("location"));
+        let text = first.report("Some card");
+        assert!(text.contains("\nNearby networks: hidden, Windows error 5\n"));
+        // Any other error may come from autoconfig, so location access may be fine.
+        assert!(!all(&check(AUTOCONFIG_OFF, Some(1168))).contains("location"));
+
+        // One thing after the other, without skipping any.
+        let second = check(DEFAULTS, Some(ACCESS_DENIED)).after(&first);
+        assert!(second.next_step().contains("location"));
+        let third = check(DEFAULTS, None).after(&second);
+        assert!(third.next_step().contains("other devices"));
+        assert!(!all(&third).contains("tweaks"));
+
+        // If they stay on, the other ideas follow.
+        let again = check(AUTOCONFIG_OFF, Some(ACCESS_DENIED)).after(&first);
+        assert!(again.next_step().contains("location"));
+
+        // The other tweaks hide nothing, so they only matter until there was a
+        // check without them.
+        let tweaked = check(SCAN_OFF, None);
+        assert!(tweaked.next_step().contains("help or hurt"));
+        assert!(!all(&tweaked).contains("location"));
+        let plain = check(DEFAULTS, None);
+        assert!(!all(&plain).contains("tweaks"));
+        let compared = check(SCAN_OFF, None).after(&plain);
+        assert!(!all(&check(SCAN_OFF, None).after(&compared)).contains("tweaks"));
+    }
+
+    /// "Fix it" turns a tweak on. The next check must not say to turn it off.
+    #[test]
+    fn fix_it_stays_on() {
+        let mut r = recording(&[30.0]);
+        r.nearby.as_mut().unwrap().away = heard_during(&[30.0]);
+        r.windows_scans = vec![35.2];
+        let before = Verdict::of(r);
+        assert!(before.fixable());
+        let mut r = bad_wifi();
+        r.settings = SCAN_OFF;
+        let v = Verdict::of(r).after(&before);
+        assert_eq!(v.cause, Cause::Unclear);
+        assert!(!v.steps().join("\n").contains("tweaks"));
+    }
+
+    /// With autoconfig off, a card that scans may go unnoticed.
+    #[test]
+    fn regular_lag_with_autoconfig_off() {
+        let mut r = recording(&[3.0, 18.0, 33.0, 48.0]);
+        assert_eq!(cause(&r), Cause::RouterOrDevice);
+        r.settings[Tweak::Autoconfig as usize] = Some(false);
+        let v = Verdict::of(r);
+        assert_eq!(v.cause, Cause::CardOrRouter);
+        assert!(v.next_step().contains("With Stop autoconfig on"));
+        assert!(!v.steps().join("\n").contains("location"));
+    }
+
+    /// Windows comes with background scan on. The text used to say just that,
+    /// which read as if a tweak were on.
+    #[test]
+    fn report_names_only_the_tweaks_that_are_on() {
+        for (settings, expected) in [
+            ([Some(true), Some(true), Some(false)], "none"),
+            (
+                [Some(true), Some(false), Some(false)],
+                "Stop background scans",
+            ),
+            (
+                [Some(true), Some(false), Some(true)],
+                "Stop background scans, Streaming mode",
+            ),
+            ([Some(false), Some(true), Some(false)], "Stop autoconfig"),
+            (
+                [Some(true), Some(true), None],
+                "none (unknown: Streaming mode)",
+            ),
+            ([None; 3], "unknown"),
+        ] {
+            let mut r = recording(&[]);
+            r.settings = settings;
+            let text = Verdict::of(r).report("Some card");
+            assert_eq!(
+                text.lines().last(),
+                Some(&*format!("Active tweaks: {expected}"))
+            );
+        }
+    }
+
+    /// 25 ms are the limit for the router. A server is further away, so there
+    /// replies over 25 ms may be perfectly normal.
+    #[test]
+    fn report_counts_late_replies_like_the_rating() {
+        let mut r = recording(&[]);
+        for pings in &mut r.internet {
+            for ping in pings.iter_mut() {
+                ping.ms = ping.ms.map(|ms| ms + 15.0);
+            }
+        }
+        let v = Verdict::of(r);
+        assert_eq!(ratings(&v), [Rating::Good, Rating::Good]);
+        let text = v.report("Some card");
+        assert_eq!(text.matches(" 0 late (over ").count(), 3, "{text}");
     }
 
     #[test]
