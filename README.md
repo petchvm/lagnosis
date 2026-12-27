@@ -1,24 +1,30 @@
-<img src="docs/icon.png" alt="" width="80">
+<div align="center">
+
+<img src="docs/icon.png" alt="A Wi-Fi symbol whose right half comes too late" width="112">
 
 # Lagnosis
 
-Windows tool that finds out why your Wi-Fi lags. It measures the connection for a
-minute, names the most likely cause and tells you what to try next. The cause can be
-Windows, another program, the router, the Wi-Fi card or the internet connection itself.
+Finds out why your Wi-Fi lags, and tells you what to try next.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/result-dark.png">
-  <img src="docs/result-light.png" alt="Lagnosis after a check. The result is &quot;Windows is the problem&quot;, with a next step and a graph each for Wi-Fi and internet.">
-</picture>
+<a href="https://github.com/petchvm/lagnosis/releases"><img src="docs/download.png" alt="Download for Windows" height="56"></a><br>
+<sub>64-bit Windows 10 or 11, under 1 MB, no installer</sub>
+
+<img src="docs/start.png" alt="Before a check, with a single button. In light mode." width="30%">&nbsp;&nbsp;
+<img src="docs/result.png" alt="The result: Windows is the problem, with a next step and a graph each for Wi-Fi and internet. In dark mode." width="30%">&nbsp;&nbsp;
+<img src="docs/fixed.png" alt="The check after the fix: Your connection is good, better than before. In the Gruvbox light theme." width="30%">
+
+</div>
+
+Lagnosis measures the connection for about a minute and names the most likely cause.
+That can be Windows, another program, the router, the Wi-Fi card or the internet
+connection itself.
+
+> [!NOTE]
+> This is a beta and has only been tested on Windows 11 so far. The file is not signed,
+> so Windows will probably warn you about it ("More info", then "Run anyway"). Smart App
+> Control may block it altogether, and turning that off just for this is not worth it.
 
 ## Usage
-
-Download `Lagnosis.exe` from the [releases page](../../releases) and run it. There is
-no installer. It needs 64-bit Windows 10 or 11 and has only been tested on 11 so far.
-
-The file is not signed, so Windows will probably warn you about it ("More info", then
-"Run anyway"). Smart App Control may block it altogether, and turning that off just
-for this is not worth it.
 
 Pause your downloads and press "Start check", preferably while the lag is happening.
 After 65 seconds you get a rating each for your Wi-Fi and your internet, a next step
