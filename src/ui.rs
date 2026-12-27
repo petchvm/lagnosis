@@ -1,8 +1,9 @@
-//! The window and tray icon, in plain Win32: a tab each for the lag check, the
-//! settings, the state of the Wi-Fi adapter and a few words about the app. The
-//! close button only hides the window.
+//! The window and tray icon, in plain Win32: a page each for the lag check, the
+//! settings and a few words about the app. The close button only hides the
+//! window.
 
 use std::cell::RefCell;
+use std::mem::take;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver};
@@ -26,21 +27,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use lagnosis::engine::{AdapterId, Choices, Engine, Error, Link, Report, Tweak};
-use lagnosis::lag::{Ping, Recording, Verdict, SLOW, SLOW_INTERNET};
+use lagnosis::engine::{Adapter, Choices, Engine, Error, Link, Report, Tweak};
+use lagnosis::lag::{graphs, usual, Cause, Ping, Rating, Recording, Verdict};
 use lagnosis::measure;
-use lagnosis::settings::{Settings, Store};
+use lagnosis::settings::{Settings, Store, Theme};
 use lagnosis::wlan::Client;
 
-use crate::icon::{self, Rgb};
+use crate::icon;
+use crate::paint::{self, text_of, wide, Emblem, Font, Kind, Look, Row, Style, Tone};
+use crate::theme::Palette;
 
 const TITLE: PCWSTR = w!("Lagnosis");
 const CLASS: PCWSTR = w!("Lagnosis.Main");
 const PAGE_CLASS: PCWSTR = w!("Lagnosis.Page");
-
-const GREEN: Rgb = [0x2e, 0x8b, 0x3d];
-const ORANGE: Rgb = [0xd0, 0x5a, 0x1e];
-const GREY: Rgb = [0x8a, 0x8a, 0x8a];
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_WLAN: u32 = WM_APP + 2;
@@ -57,56 +56,107 @@ const TIMER_FOLLOW_UP: usize = 3;
 const TIMER_CHECK: usize = 4;
 /// Changes "Copied" back into the button's name.
 const TIMER_COPIED: usize = 5;
+/// Moves the symbol while a check runs.
+const TIMER_PULSE: usize = 6;
 
 // Missing from windows-sys: the tray icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
-const ID_SAVE: i32 = IDOK; // so that Enter saves
-const ID_ADAPTERS: i32 = 100;
-const ID_CHECKBOX: i32 = 101;
+/// Any switch or theme. What it says applies at once.
+const ID_OPTION: i32 = 101;
 const ID_CHECK: i32 = 102;
 const ID_COPY: i32 = 103;
 const ID_FIX: i32 = 104;
+const ID_LINK: i32 = 105;
+const ID_QUIT: i32 = 106;
+/// Pictures.
+const ID_ICON: i32 = 111;
+const ID_EMBLEM: i32 = 112;
+const ID_PROGRESS: i32 = 113;
+const ID_ROW: i32 = 114;
+const ID_LEGEND: i32 = 115;
+/// Texts. Which `Style` they have comes on top.
+const ID_TEXT: i32 = 120;
 
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
 
-const PAGE_SETTINGS: usize = 1;
-
 // Windows-sys keeps these in otherwise unneeded modules.
 const CF_UNICODETEXT: u32 = 13;
-const SS_ICON: u32 = 0x3;
 const SS_OWNERDRAW: u32 = 0xd;
-const SS_ETCHEDHORZ: u32 = 0x10;
 const SS_NOPREFIX: u32 = 0x80;
-const SS_CENTERIMAGE: u32 = 0x200;
 
-// Sizes at 100% scaling.
-const CLIENT: (i32, i32) = (320, 346);
-const MARGIN: i32 = 6;
+// Sizes at 100% scaling. A graph has a bar of five pixels for every second.
+const WIDTH: i32 = 5 * measure::LENGTH.as_secs() as i32 + 2 * paint::PADDING;
+const MARGIN: i32 = 16;
+const CLIENT: (i32, i32) = (WIDTH + 2 * MARGIN, 560);
+const TABS: i32 = 36;
+/// Where the pages begin. The tabs lie right above.
+const TOP: i32 = 4 + TABS;
+const BUTTON: i32 = 34;
+/// The symbol: alone on a page, and next to a text.
+const BIG: i32 = 84;
+const SMALL: i32 = 52;
 
-/// The ping, in ms, that fills the height of the lag check's graphs.
-const GRAPH_TOP: f32 = 200.0;
-
+const LINK: &str = "github.com/petchvm/lagnosis";
 const ABOUT: &str = concat!(
     "Lagnosis ",
     env!("CARGO_PKG_VERSION"),
-    "\ngithub.com/petchvm/lagnosis\n\n\
-     Finds out why your Wi-Fi lags, and what you can do about it.\n\n\
-     Some lag comes from Windows itself: now and then it looks for other Wi-Fi \
-     networks, and your game has to wait. The tweaks in Settings stop that \
-     while this app runs.\n\n\
-     Closing this window only hides the app next to the clock. To quit and \
-     restore the Windows defaults, right-click its icon there."
+    "\n",
+    env!("CARGO_PKG_DESCRIPTION"),
+    "."
 );
+const ABOUT_NOTES: &str =
+    "Closing the window only hides it. Lagnosis stays next to the clock, and \
+     your tweaks stay on until you quit.";
+const CREDIT: &str = "Gruvbox colours by morhetz, base16 version by Dawid Kurek.";
 
-const CHECK_TITLE: &str = "Find out what causes your lag";
-const CHECK_INTRO: &str = "This pings your router and two public servers on the \
-     internet for about a minute, looks for lag and names the likely cause.\n\n\
-     Pause downloads first. Windows may ask to let the app use your location, \
-     because the check looks at the list of nearby networks. It works without \
-     that, but can tell you less.";
-const COPY: &str = "&Copy result";
+const INTRO: &str = "Why does your Wi-Fi lag?\n\
+     One minute of pings shows whether it is your Wi-Fi, your internet or this PC.";
+const NOTES: &str = "Pause downloads first. They cause lag themselves.\n\
+     Windows may ask for your location. The check looks at nearby networks. Without them it \
+     can tell you less.";
+const COPY: &str = "C&opy result";
+const FIX: &str = "&Fix it";
+const QUIT: &str = "&Quit Lagnosis";
+
+const THEMES: [(Theme, &str); 5] = [
+    (Theme::MatchWindows, "Match\nWindows"),
+    (Theme::Light, "Light"),
+    (Theme::Dark, "Dark"),
+    (Theme::GruvboxLight, "Gruvbox\nlight"),
+    (Theme::GruvboxDark, "Gruvbox\ndark"),
+];
+
+/// The tweaks, and what there is to say about them.
+const TWEAKS: [(Tweak, &str, &str); 3] = [
+    (
+        Tweak::BackgroundScan,
+        "Stop &background scans",
+        "Windows no longer looks for other networks.",
+    ),
+    (
+        Tweak::StreamingMode,
+        "&Streaming mode",
+        "Worth adding if some lag remains.",
+    ),
+    (
+        Tweak::Autoconfig,
+        "Stop &autoconfig",
+        "Windows lists no networks at all. Best left off.",
+    ),
+];
+const NEEDS_ADMINISTRATOR: &str = "Needs administrator rights.";
+const WAITING: &str = "Waits until Wi-Fi is connected.";
+const NOT_SUPPORTED: &str = "Your Wi-Fi card doesn't support this.";
+const REFUSED: &str = "Windows refused this.";
+const SOMEONE_ELSE: &str = "Another program has turned this on.";
+
+/// The symbol with both halves in step.
+const IN_STEP: Emblem = Emblem {
+    lag: 0.0,
+    tone: Tone::Quick,
+};
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -120,11 +170,9 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 struct App {
     window: HWND,
-    tab: HWND,
-    pages: [HWND; 4],
+    tabs: HWND,
+    pages: [HWND; 3],
     controls: Controls,
-    font: HFONT,
-    bold: HFONT,
     icons: Icons,
     in_tray: bool,
     /// Set by `shut_down`: a refresh still queued must not undo the clean-up.
@@ -139,17 +187,52 @@ struct App {
     engine: Engine,
     client: Option<Client>,
     reports: Vec<Report>,
-    listed: Vec<(AdapterId, String)>,
-    selected: Option<AdapterId>,
     autoconfig_left_off: bool,
 
-    /// Where a running lag check reports to. It stops once this is gone.
-    check: Option<Receiver<Progress>>,
-    /// The slowest ping in each second of the last lag check, in ms: to the
-    /// router and to two servers on the internet.
-    bars: [Vec<f32>; 3],
-    /// The last lag check's result, for copying.
-    result: Option<String>,
+    /// How much bigger than usual everything is, because text is, or how much
+    /// smaller, because the screen is.
+    zoom: f32,
+    view: View,
+    emblem: Emblem,
+    rows: [Row; 2],
+    /// A running lag check. It stops once this is gone.
+    check: Option<Check>,
+    /// The last one that finished, and the adapter it was about.
+    last: Option<(Adapter, Verdict)>,
+}
+
+/// What the page for the lag check shows.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// What the check is about.
+    Start,
+    /// Why it can't run.
+    Message,
+    /// A running check with its graphs.
+    Running,
+    Result,
+    /// What came of "Fix it", above the graphs from before.
+    Fixed,
+}
+
+impl View {
+    fn is_after_a_check(self) -> bool {
+        matches!(self, View::Result | View::Fixed)
+    }
+}
+
+struct Check {
+    adapter: Adapter,
+    progress: Receiver<Progress>,
+    /// To the router and to two servers on the internet.
+    pings: [Vec<Ping>; 3],
+}
+
+impl Check {
+    /// How many seconds have passed.
+    fn passed(&self) -> f32 {
+        self.pings[0].last().map_or(0.0, |ping| ping.at)
+    }
 }
 
 enum Progress {
@@ -158,37 +241,38 @@ enum Progress {
 }
 
 struct Controls {
-    adapter_group: HWND,
-    adapters: HWND,
-    tweak_group: HWND,
-    row_icons: [HWND; 3],
-    row_texts: [HWND; 3],
-    row_shield: HWND,
-    line: HWND,
-    status: HWND,
-    startup_group: HWND,
-    with_windows: HWND,
-    minimized: HWND,
-    choice_group: HWND,
-    choices: [HWND; 3],
-    choice_shield: HWND,
-    save: HWND,
-    graph_group: HWND,
-    graphs: [HWND; 2],
+    icon: HWND,
+    welcome: HWND,
+    notes: HWND,
+    emblem: HWND,
+    story: HWND,
+    progress: HWND,
+    next: HWND,
+    rows: [HWND; 2],
+    legend: HWND,
+    fix: HWND,
     check: HWND,
     copy: HWND,
-    fix: HWND,
-    headline: HWND,
-    details: HWND,
+
+    titles: [HWND; 3],
+    themes: [HWND; 5],
+    tweaks: [HWND; 3],
+    with_windows: HWND,
+    minimized: HWND,
+    status: HWND,
+
+    about_icon: HWND,
     about: HWND,
+    link: HWND,
+    quit: HWND,
+    about_notes: HWND,
+    credit: HWND,
 }
 
 #[derive(Default)]
 struct Icons {
-    app_small: Icon,
-    app_big: Icon,
-    active: Icon,
-    inactive: Icon,
+    small: Icon,
+    big: Icon,
 }
 
 /// An icon we created and must destroy.
@@ -201,8 +285,8 @@ impl Default for Icon {
 }
 
 impl Icon {
-    fn new(size: i32, colour: Rgb) -> Self {
-        let bits = icon::dib(size as usize, colour);
+    fn new(size: i32) -> Self {
+        let bits = icon::dib(size as usize);
         // SAFETY: `bits` is a complete icon image of the stated length.
         Icon(unsafe {
             CreateIconFromResourceEx(bits.as_ptr(), bits.len() as u32, 1, 0x30000, size, size, 0)
@@ -239,8 +323,8 @@ pub fn run() {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
         });
-        register_class(CLASS, Some(main_proc), COLOR_BTNFACE);
-        register_class(PAGE_CLASS, Some(page_proc), COLOR_WINDOW);
+        register_class(CLASS, Some(main_proc));
+        register_class(PAGE_CLASS, Some(page_proc));
 
         let app = App::new();
         let (window, minimized) = (app.window, app.settings.start_minimized);
@@ -262,12 +346,11 @@ pub fn run() {
     }
 }
 
-unsafe fn register_class(name: PCWSTR, proc: WNDPROC, background: SYS_COLOR_INDEX) {
+unsafe fn register_class(name: PCWSTR, proc: WNDPROC) {
     let mut class: WNDCLASSW = std::mem::zeroed();
     class.lpfnWndProc = proc;
     class.hInstance = GetModuleHandleW(null());
     class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-    class.hbrBackground = GetSysColorBrush(background);
     class.lpszClassName = name;
     RegisterClassW(&class);
 }
@@ -297,6 +380,9 @@ unsafe extern "system" fn main_proc(
         WM_TIMER if wparam == TIMER_CHECK => {
             with_app(App::follow_check);
         }
+        WM_TIMER if wparam == TIMER_PULSE => {
+            with_app(App::pulse);
+        }
         WM_TIMER if wparam == TIMER_COPIED => {
             KillTimer(window, wparam);
             with_app(|a| set_text(a.controls.copy, COPY));
@@ -315,26 +401,31 @@ unsafe extern "system" fn main_proc(
         WM_COMMAND => {
             let (id, event) = ((wparam & 0xffff) as i32, (wparam >> 16) as u32);
             match id {
-                ID_SAVE if event == BN_CLICKED => tell_if_unsaved(window, with_app(App::save)),
-                ID_ADAPTERS if event == CBN_SELCHANGE => {
-                    with_app(App::adapter_picked);
-                }
-                ID_CHECKBOX if event == BN_CLICKED => {
-                    with_app(|a| a.update_save_button());
-                }
-                ID_CHECK if event == BN_CLICKED => {
+                _ if event != BN_CLICKED => {}
+                ID_OPTION => tell_if_unsaved(window, with_app(App::save)),
+                ID_CHECK => {
                     with_app(App::start_or_stop_check);
                 }
-                ID_COPY if event == BN_CLICKED => {
+                ID_COPY => {
                     with_app(App::copy_result);
                 }
-                ID_FIX if event == BN_CLICKED => tell_if_unsaved(window, with_app(App::fix)),
+                ID_FIX => tell_if_unsaved(window, with_app(App::fix)),
+                ID_LINK => {
+                    let page = wide(&format!("https://{LINK}"));
+                    let (verb, none) = (w!("open"), null());
+                    ShellExecuteW(window, verb, page.as_ptr(), none, none, SW_SHOWNORMAL);
+                }
+                ID_QUIT => quit(window),
                 _ => {}
             }
         }
-        WM_DRAWITEM => {
-            with_app(|a| a.draw_graph(&*(lparam as *const DRAWITEMSTRUCT)));
+        WM_ERASEBKGND => {
+            erase(window, wparam as HDC);
             return 1;
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            with_app(|a| a.dress(false));
+            return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_TRAY => match lparam as u32 & 0xffff {
             NIN_SELECT | NIN_KEYSELECT => show(window),
@@ -359,11 +450,22 @@ unsafe extern "system" fn main_proc(
             }
         }
         WM_DPICHANGED => {
-            let r = &*(lparam as *const RECT);
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            SetWindowPos(window, null_mut(), r.left, r.top, w, h, flags);
-            with_app(App::lay_out);
+            let suggested = *(lparam as *const RECT);
+            with_app(|a| {
+                let monitor = MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST);
+                let (_, (w, h)) = a.fit(monitor);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    w,
+                    h,
+                    flags,
+                );
+                a.lay_out();
+            });
         }
         WM_DESTROY => PostQuitMessage(0),
         _ if message == taskbar_created() => {
@@ -385,7 +487,13 @@ unsafe fn tell_if_unsaved(window: HWND, outcome: Option<Result<(), Error>>) {
     }
 }
 
-/// Hosts one tab's controls: passes their messages on and paints them white.
+unsafe fn erase(window: HWND, dc: HDC) {
+    let mut area: RECT = std::mem::zeroed();
+    GetClientRect(window, &mut area);
+    paint::fill(dc, &area, Look::get().palette.back);
+}
+
+/// Hosts one page's controls: passes their messages on and paints them.
 unsafe extern "system" fn page_proc(
     page: HWND,
     message: u32,
@@ -393,11 +501,34 @@ unsafe extern "system" fn page_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_COMMAND | WM_DRAWITEM => SendMessageW(GetParent(page), message, wparam, lparam),
+        WM_COMMAND => SendMessageW(GetParent(page), message, wparam, lparam),
+        WM_ERASEBKGND => {
+            erase(page, wparam as HDC);
+            1
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            SetBkColor(wparam as HDC, GetSysColor(COLOR_WINDOW));
-            SetTextColor(wparam as HDC, GetSysColor(COLOR_WINDOWTEXT));
-            GetSysColorBrush(COLOR_WINDOW) as LRESULT
+            SetDCBrushColor(wparam as HDC, Look::get().palette.back);
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_NOTIFY if (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW => {
+            paint::button(&*(lparam as *const NMCUSTOMDRAW))
+        }
+        WM_DRAWITEM => {
+            let item = &*(lparam as *const DRAWITEMSTRUCT);
+            let (dc, area, id) = (item.hDC, &item.rcItem, item.CtlID as i32);
+            match Style::ALL.get((id - ID_TEXT) as usize) {
+                Some(style) => style.paint(dc, area, &text_of(item.hwndItem)),
+                None if id == ID_ICON => paint::app_icon(dc, area),
+                None if id == ID_LEGEND => paint::legend(dc, area, &text_of(item.hwndItem)),
+                None => {
+                    with_app(|a| a.draw(item));
+                }
+            }
+            1
+        }
+        WM_SETCURSOR if GetDlgCtrlID(wparam as HWND) == ID_LINK => {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            1
         }
         _ => DefWindowProcW(page, message, wparam, lparam),
     }
@@ -459,7 +590,7 @@ impl App {
                 0,
                 class,
                 wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
+                WS_CHILD | style,
                 0,
                 0,
                 0,
@@ -471,27 +602,23 @@ impl App {
             )
         };
 
-        let tab = child(
-            window,
-            w!("SysTabControl32"),
-            "",
-            WS_TABSTOP | WS_CLIPSIBLINGS,
-            0,
-        );
-        let names = ["Lag check", "Settings", "Status", "About"];
+        let style = WS_VISIBLE | WS_TABSTOP | TCS_FIXEDWIDTH;
+        let tabs = child(window, w!("SysTabControl32"), "", style, 0);
+        paint::paint_tabs(tabs);
+        let names = ["Check", "Settings", "About"];
         for (i, name) in names.iter().enumerate() {
             let mut text = wide(name);
             let mut item: TCITEMW = std::mem::zeroed();
             item.mask = TCIF_TEXT;
             item.pszText = text.as_mut_ptr();
-            SendMessageW(tab, TCM_INSERTITEMW, i, &raw const item as LPARAM);
+            SendMessageW(tabs, TCM_INSERTITEMW, i, &raw const item as LPARAM);
         }
         let pages = names.map(|_| {
             CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 PAGE_CLASS,
                 null(),
-                WS_CHILD | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
                 0,
                 0,
@@ -503,71 +630,81 @@ impl App {
             )
         });
 
-        let elevated = is_elevated();
-        let [check, settings, status, about] = pages;
-        let label = SS_NOPREFIX | SS_CENTERIMAGE;
-        let picture = SS_ICON | SS_CENTERIMAGE;
-        let group = |page, text| child(page, w!("BUTTON"), text, BS_GROUPBOX as u32, 0);
-        let checkbox = |text| {
-            let style = BS_AUTOCHECKBOX as u32 | WS_TABSTOP;
-            child(settings, w!("BUTTON"), text, style, ID_CHECKBOX)
+        let [check, settings, about] = pages;
+        // Lies below the buttons on it.
+        let owner_drawn = WS_VISIBLE | WS_CLIPSIBLINGS | SS_NOPREFIX | SS_OWNERDRAW;
+        let drawn = |page, text, id| {
+            let control = child(page, w!("STATIC"), text, owner_drawn, id);
+            paint::keep_calm(control);
+            control
         };
-        let text = |page, text, style| child(page, w!("STATIC"), text, style, 0);
+        let picture = |page, id| drawn(page, "", id);
+        let text = |page, text, style: Style| drawn(page, text, ID_TEXT + style as i32);
+        let button = |page, text, id| child(page, w!("BUTTON"), text, WS_TABSTOP, id);
+        let option = |text: &str, style: i32| {
+            let style = style as u32 | WS_VISIBLE | WS_TABSTOP;
+            child(settings, w!("BUTTON"), text, style, ID_OPTION)
+        };
+        // Each of these begins a group, within which the arrow keys work.
+        let switch = |text: &str| option(text, BS_AUTOCHECKBOX | WS_GROUP as i32);
+        // In the order in which the Tab key and screen readers visit them.
         let controls = Controls {
-            adapters: child(
-                status,
-                w!("COMBOBOX"),
-                "",
-                CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
-                ID_ADAPTERS,
-            ),
-            adapter_group: group(status, "Wi-Fi adapter"),
-            row_icons: [(); 3].map(|()| text(status, "", picture)),
-            row_texts: [(); 3].map(|()| text(status, "", label)),
-            row_shield: text(status, "", picture),
-            tweak_group: group(status, "Its settings in Windows"),
-            line: text(status, "", SS_ETCHEDHORZ),
-            status: text(status, "", SS_NOPREFIX),
-            with_windows: checkbox("Start with &Windows"),
-            minimized: checkbox("Start &minimized to tray"),
-            startup_group: group(settings, "Startup"),
-            choices: [
-                checkbox(if elevated {
-                    "Disable &autoconfig (not recommended)"
+            icon: picture(check, ID_ICON),
+            emblem: picture(check, ID_EMBLEM),
+            welcome: text(check, "", Style::Welcome),
+            story: text(check, "", Style::Story),
+            progress: picture(check, ID_PROGRESS),
+            next: text(check, "", Style::Next),
+            rows: [ID_ROW; 2].map(|id| picture(check, id)),
+            legend: picture(check, ID_LEGEND),
+            fix: button(check, FIX, ID_FIX),
+            check: button(check, "", ID_CHECK),
+            copy: button(check, COPY, ID_COPY),
+            notes: text(check, NOTES, Style::Notes),
+
+            titles: ["Theme", "Tweaks\nonly while Lagnosis runs", "Startup"]
+                .map(|title| text(settings, title, Style::Title)),
+            themes: THEMES.map(|(theme, name)| {
+                let first = if theme == Theme::ALL[0] {
+                    WS_GROUP as i32
                 } else {
-                    "Disable &autoconfig (run as administrator)"
-                }),
-                checkbox("Disable &background scan"),
-                checkbox("Enable &streaming mode"),
-            ],
-            choice_shield: text(settings, "", picture),
-            choice_group: group(settings, "Tweaks"),
-            save: child(
-                settings,
-                w!("BUTTON"),
-                "Save",
-                BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-                ID_SAVE,
-            ),
-            graphs: ["Wi-Fi", "Internet"].map(|name| text(check, name, SS_OWNERDRAW)),
-            check: child(check, w!("BUTTON"), "&Start", WS_TABSTOP, ID_CHECK),
-            copy: child(check, w!("BUTTON"), COPY, WS_TABSTOP | WS_DISABLED, ID_COPY),
-            fix: child(check, w!("BUTTON"), "&Fix it", WS_TABSTOP, ID_FIX),
-            graph_group: group(check, "Slowest reply each second, up to 200 ms"),
-            headline: text(check, CHECK_TITLE, SS_NOPREFIX),
-            details: text(check, CHECK_INTRO, SS_NOPREFIX),
-            about: text(about, ABOUT, SS_NOPREFIX),
+                    0
+                };
+                let button = option(name, BS_AUTORADIOBUTTON | first);
+                paint::set_number(button, theme as isize);
+                button
+            }),
+            tweaks: TWEAKS.map(|(_, name, about)| switch(&format!("{name}\n{about}"))),
+            with_windows: switch("Start with &Windows"),
+            minimized: switch("Start &hidden next to the clock"),
+            status: text(settings, "", Style::Status),
+
+            about_icon: picture(about, ID_ICON),
+            about: text(about, ABOUT, Style::Welcome),
+            link: button(about, LINK, ID_LINK),
+            quit: button(about, QUIT, ID_QUIT),
+            about_notes: text(about, ABOUT_NOTES, Style::Notes),
+            credit: text(about, CREDIT, Style::Credit),
         };
+        for (button, kind) in [
+            (controls.fix, Kind::Main),
+            (controls.link, Kind::Link),
+            (controls.quit, Kind::OnCard),
+        ] {
+            paint::set_number(button, kind as isize);
+        }
+        for button in [controls.link, controls.quit] {
+            ShowWindow(button, SW_SHOWNA);
+        }
 
         let store = Store::default();
         let exe = std::env::current_exe().unwrap_or_default();
+        let elevated = is_elevated();
         App {
             window,
-            tab,
+            tabs,
             pages,
             controls,
-            font: null_mut(),
-            bold: null_mut(),
             icons: Icons::default(),
             in_tray: false,
             closing: false,
@@ -580,164 +717,276 @@ impl App {
             engine: Engine::new(elevated),
             client: None,
             reports: Vec::new(),
-            listed: Vec::new(),
-            selected: None,
+            zoom: 1.0,
+            view: View::Start,
+            emblem: IN_STEP,
+            rows: Default::default(),
             check: None,
-            bars: Default::default(),
-            result: None,
+            last: None,
         }
     }
 
     fn start(&mut self) {
         // SAFETY: all handles were created in `new` on this thread.
         unsafe {
-            let dpi = GetDpiForWindow(self.window);
-            let mut r = RECT {
-                left: 0,
-                top: 0,
-                right: scale(CLIENT.0, dpi),
-                bottom: scale(CLIENT.1, dpi),
-            };
-            let style = GetWindowLongW(self.window, GWL_STYLE) as u32;
-            AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let mut monitor: MONITORINFO = std::mem::zeroed();
-            monitor.cbSize = size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(
-                MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            );
-            let work = monitor.rcWork;
+            let (work, (w, h)) = self.fit(MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST));
             let x = (work.left + work.right - w) / 2;
             let y = (work.top + work.bottom - h) / 2;
             SetWindowPos(self.window, null_mut(), x, y, w, h, SWP_NOZORDER);
+            // Shortcuts and focus only show once someone uses the keyboard.
+            SendMessageW(self.window, WM_CHANGEUISTATE, UIS_INITIALIZE as WPARAM, 0);
         }
+        self.dress(true);
         self.lay_out();
         self.fill_in_settings();
-        self.show_buttons(false);
+        self.show(View::Start, INTRO, "");
         self.show_selected_page();
         self.sync();
         // SAFETY: valid window owned by this thread.
         unsafe { SetTimer(self.window, TIMER_REGULAR, 30_000, None) };
     }
 
+    /// Zooms so that the window suits the size of Windows' texts and fits the
+    /// monitor. Returns the monitor's free area and how big the window has to be.
+    fn fit(&mut self, monitor: HMONITOR) -> (RECT, (i32, i32)) {
+        // SAFETY: all handles were created in `new` on this thread, and the
+        // size of the structure is passed along with it.
+        unsafe {
+            let mut about: MONITORINFO = std::mem::zeroed();
+            about.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(monitor, &mut about);
+            let work = about.rcWork;
+
+            let dpi = GetDpiForWindow(self.window);
+            let mut frame: RECT = std::mem::zeroed();
+            let style = GetWindowLongW(self.window, GWL_STYLE) as u32;
+            AdjustWindowRectExForDpi(&mut frame, style, 0, 0, dpi);
+            let (frame_w, frame_h) = (frame.right - frame.left, frame.bottom - frame.top);
+
+            let room = (work.bottom - work.top - frame_h) as f32;
+            let fits = room / (CLIENT.1 as f32 * dpi as f32 / 96.0);
+            self.zoom = paint::text_size().min(fits).max(0.7);
+            let mut look = Look::get();
+            look.dpi = self.dpi();
+            let size = (
+                look.scale(CLIENT.0) + frame_w,
+                look.scale(CLIENT.1) + frame_h,
+            );
+            (work, size)
+        }
+    }
+
+    /// The scaling of what the window shows.
+    fn dpi(&self) -> u32 {
+        // SAFETY: valid window owned by this thread.
+        (unsafe { GetDpiForWindow(self.window) } as f32 * self.zoom).round() as u32
+    }
+
+    /// Puts on the colours that the settings and Windows ask for.
+    fn dress(&self, always: bool) {
+        let mut look = Look::get();
+        let palette = Palette::of(self.settings.theme);
+        if always || palette != look.palette {
+            look.palette = palette;
+            look.set();
+            palette.dress(self.window);
+            let everything = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+            // SAFETY: valid window owned by this thread.
+            unsafe { RedrawWindow(self.window, null(), null_mut(), everything) };
+        }
+    }
+
     /// Positions everything for the window's current scaling.
     fn lay_out(&mut self) {
+        let old = Look::get();
+        let mut look = old;
+        look.dpi = self.dpi();
+        look.load_fonts();
+        look.set();
+        let s = |n| look.scale(n);
+        // SAFETY: only looks up a size.
+        let size = |which| unsafe { GetSystemMetricsForDpi(which, GetDpiForWindow(self.window)) };
+        let new_icons = Icons {
+            small: Icon::new(size(SM_CXSMICON)),
+            big: Icon::new(size(SM_CXICON)),
+        };
+        let old_icons = std::mem::replace(&mut self.icons, new_icons);
+
+        let c = &self.controls;
         // SAFETY: all handles were created in `new` on this thread, and
         // replaced fonts and icons are released only once nothing uses them.
         unsafe {
-            let dpi = GetDpiForWindow(self.window);
-            let s = |n| scale(n, dpi);
+            for (which, icon) in [(ICON_SMALL, &self.icons.small), (ICON_BIG, &self.icons.big)] {
+                SendMessageW(self.window, WM_SETICON, which as WPARAM, icon.0 as LPARAM);
+            }
             let place = |control, x, y, w, h| {
                 MoveWindow(control, s(x), s(y), s(w), s(h), 1);
             };
 
-            let old_fonts = [
-                std::mem::replace(&mut self.font, message_font(dpi, false)),
-                std::mem::replace(&mut self.bold, message_font(dpi, true)),
-            ];
-            let old_icons = std::mem::replace(
-                &mut self.icons,
-                Icons {
-                    app_small: Icon::new(s(16), icon::BLUE),
-                    app_big: Icon::new(s(32), icon::BLUE),
-                    active: Icon::new(s(20), GREEN),
-                    inactive: Icon::new(s(20), GREY),
-                },
-            );
-            SendMessageW(self.tab, WM_SETFONT, self.font as WPARAM, 1);
+            // What the control itself keeps free around its tabs.
+            let tab = ((s(WIDTH) - 4) / 3, s(TABS) - 4);
+            let sizes = (tab.1 << 16 | tab.0) as LPARAM;
+            SendMessageW(self.tabs, TCM_SETITEMSIZE, 0, sizes);
+            place(self.tabs, MARGIN, TOP - TABS, WIDTH, TABS);
             for page in self.pages {
-                EnumChildWindows(page, Some(set_font), self.font as LPARAM);
+                place(page, 0, TOP, CLIENT.0, CLIENT.1 - TOP);
             }
-            set_font(self.controls.headline, self.bold as LPARAM);
-            for (which, icon) in [
-                (ICON_SMALL, &self.icons.app_small),
-                (ICON_BIG, &self.icons.app_big),
+
+            let mut y = 14;
+            let [theme, tweaks, startup] = c.titles;
+            place(theme, MARGIN, y, WIDTH, 18);
+            y += 24 - paint::RING;
+            let (preview, height) = (70, 85);
+            let between = WIDTH + 2 * paint::RING - preview;
+            for (i, button) in c.themes.into_iter().enumerate() {
+                let x = MARGIN - paint::RING + between * i as i32 / (c.themes.len() as i32 - 1);
+                place(button, x, y, preview, height);
+            }
+            y += height + 10;
+            for (title, switches, height) in [
+                (tweaks, &c.tweaks[..], 52),
+                (startup, &[c.with_windows, c.minimized], 40),
             ] {
-                SendMessageW(self.window, WM_SETICON, which as WPARAM, icon.0 as LPARAM);
+                place(title, MARGIN, y, WIDTH, 18);
+                y += 24;
+                for switch in switches {
+                    place(*switch, MARGIN, y, WIDTH, height);
+                    y += height + 4;
+                }
+                y += 11;
             }
+            place(c.status, MARGIN, y - 2, WIDTH, 34);
+        }
+        self.lay_out_check();
+        self.lay_out_about();
+        self.update_tray();
+        // SAFETY: valid window owned by this thread.
+        unsafe { InvalidateRect(self.window, null(), 1) };
+        old.delete_fonts();
+        drop(old_icons);
+    }
 
-            let (w, h) = (CLIENT.0 - 2 * MARGIN, CLIENT.1 - 2 * MARGIN);
-            place(self.tab, MARGIN, MARGIN, w, h);
-            let mut inner = RECT {
-                left: s(MARGIN),
-                top: s(MARGIN),
-                right: s(MARGIN) + s(w),
-                bottom: s(MARGIN) + s(h),
+    /// Positions what the lag check has to say, depending on how much that is.
+    fn lay_out_check(&self) {
+        let look = Look::get();
+        let s = |n| look.scale(n);
+        let c = &self.controls;
+        let (left, width, bottom) = (s(MARGIN), s(WIDTH), s(CLIENT.1 - TOP - MARGIN));
+        let result = self.view.is_after_a_check();
+        let fixable =
+            self.view == View::Result && self.last.as_ref().is_some_and(|(_, v)| v.fixable());
+        // SAFETY: handles from `new`.
+        unsafe {
+            let show = |control, on| {
+                ShowWindow(control, if on { SW_SHOWNA } else { SW_HIDE });
             };
-            SendMessageW(self.tab, TCM_ADJUSTRECT, 0, &raw mut inner as LPARAM);
-            for page in self.pages {
-                SetWindowPos(
-                    page,
-                    HWND_TOP,
-                    inner.left,
-                    inner.top,
-                    inner.right - inner.left,
-                    inner.bottom - inner.top,
-                    SWP_NOACTIVATE,
-                );
+            let place = |control, x, y, w, h| {
+                MoveWindow(control, x, y, w, h, 1);
+            };
+            let wide = |button| paint::text_width(&text_of(button), Font::Bold);
+
+            show(c.icon, self.view == View::Start);
+            show(c.emblem, self.view != View::Start);
+            show(c.notes, self.view == View::Start);
+            show(c.progress, self.view == View::Running);
+            show(c.next, result && GetWindowTextLengthW(c.next) > 0);
+            show(c.fix, fixable);
+            show(c.check, true);
+            show(c.copy, result);
+            let main = !fixable && self.view != View::Running;
+            let kind = if main { Kind::Main } else { Kind::Normal };
+            paint::set_number(c.check, kind as isize);
+
+            let with_graphs = result || self.view == View::Running;
+            show(c.welcome, !with_graphs);
+            for control in [c.story, c.rows[0], c.rows[1], c.legend] {
+                show(control, with_graphs);
+            }
+            if !with_graphs {
+                let centred = |control, y, w, h| place(control, (s(CLIENT.0) - w) / 2, y, w, h);
+                centred(c.icon, s(44), s(BIG), s(BIG));
+                centred(c.emblem, s(44), s(BIG), s(BIG));
+                let (y, room) = (s(44 + BIG + 18), s(300));
+                let height = Style::Welcome.height(&text_of(c.welcome), room);
+                centred(c.welcome, y, room, height);
+                centred(c.check, y + height + s(20), wide(c.check) + s(68), s(40));
+                let height = Style::Notes.height(NOTES, width);
+                place(c.notes, left, bottom - height, width, height);
+                return;
             }
 
-            let c = &self.controls;
-            let w = (inner.right - inner.left) * 96 / dpi as i32 - 16;
-            place(c.adapter_group, 8, 4, w, 56);
-            place(c.adapters, 18, 26, w - 20, 200);
-            place(c.tweak_group, 8, 66, w, 110);
-            for i in 0..3 {
-                let y = 88 + 28 * i as i32;
-                place(c.row_icons[i], 20, y, 20, 20);
-                place(c.row_texts[i], 48, y, 150, 20);
+            let mut y = s(MARGIN);
+            place(c.emblem, left, y, s(SMALL), s(SMALL));
+            let (x, room) = (left + s(SMALL + 14), width - s(SMALL + 14));
+            let height = Style::Story.height(&text_of(c.story), room);
+            place(c.story, x, y, room, height);
+            y += height.max(s(SMALL)) + s(14);
+            if !result {
+                place(c.progress, left, y, width, s(4));
+                y += s(14);
+            } else if GetWindowTextLengthW(c.next) > 0 {
+                let height = Style::Next.height(&text_of(c.next), width);
+                place(c.next, left, y, width, height);
+                y += height + s(10);
             }
-            place(c.row_shield, 202, 90, 16, 16);
-            place(c.line, 8, 184, w, 2);
-            place(c.status, 10, 190, w - 4, 34);
+            // The more text there is, the less room the graphs get.
+            let buttons = bottom - s(BUTTON);
+            let room = buttons - y - s(10 + 8 + 16 + 14);
+            let row = (room / 2).min(s(paint::ROW + 84));
+            for control in c.rows {
+                place(control, left, y, width, row);
+                y += row + s(10);
+            }
+            place(c.legend, left, y - s(2), width, s(16));
 
-            place(c.startup_group, 8, 4, w, 70);
-            place(c.with_windows, 20, 24, w - 24, 20);
-            place(c.minimized, 20, 46, w - 24, 20);
-            place(c.choice_group, 8, 80, w, 94);
-            for (y, choice) in [100, 122, 144].into_iter().zip(c.choices) {
-                place(choice, 20, y, w - 48, 20);
+            let mut x = left;
+            for (button, shown) in [(c.fix, fixable), (c.check, true), (c.copy, result)] {
+                if shown {
+                    let width = wide(button) + s(36);
+                    place(button, x, buttons, width, s(BUTTON));
+                    x += width + s(8);
+                }
             }
-            place(c.choice_shield, w - 18, 102, 16, 16);
-            place(c.save, 8 + w - 84, 184, 84, 26);
-            place(c.graph_group, 8, 4, w, 116);
-            for (y, graph) in [24, 70].into_iter().zip(c.graphs) {
-                place(graph, 18, y, w - 116, 40);
-            }
-            for (y, button) in [23, 54, 85].into_iter().zip([c.check, c.copy, c.fix]) {
-                place(button, w - 88, y, 86, 26);
-            }
-            place(c.headline, 10, 128, w - 4, 18);
-            place(c.details, 10, 148, w - 4, 154);
-            place(c.about, 12, 10, w - 8, 280);
-            // They could not draw themselves while we were busy moving them.
-            for graph in c.graphs {
-                InvalidateRect(graph, null(), 0);
-            }
+        }
+    }
 
-            let shield = LoadImageW(null_mut(), IDI_SHIELD, IMAGE_ICON, s(16), s(16), LR_SHARED);
-            for control in [c.row_shield, c.choice_shield] {
-                SendMessageW(control, STM_SETICON, shield as WPARAM, 0);
-            }
+    fn lay_out_about(&self) {
+        let look = Look::get();
+        let s = |n| look.scale(n);
+        let c = &self.controls;
+        let (left, width) = (s(MARGIN), s(WIDTH));
+        // SAFETY: handles from `new`.
+        unsafe {
+            let place = |control, x, y, w, h| {
+                MoveWindow(control, x, y, w, h, 1);
+            };
+            let centred = |control, y, w, h| place(control, (s(CLIENT.0) - w) / 2, y, w, h);
+            centred(c.about_icon, s(44), s(BIG), s(BIG));
+            let y = s(44 + BIG + 18);
+            let height = Style::Welcome.height(ABOUT, width);
+            centred(c.about, y, width, height);
+            let wide = paint::text_width(LINK, Font::Normal) + s(8);
+            centred(c.link, y + height + s(2), wide, s(24));
 
-            self.show_reports();
-            self.update_tray();
-            InvalidateRect(self.window, null(), 1);
-            for font in old_fonts {
-                DeleteObject(font);
-            }
-            drop(old_icons);
+            let mut bottom = s(CLIENT.1 - TOP - MARGIN) - s(14);
+            place(c.credit, left, bottom, width, s(14));
+            bottom -= s(10);
+            let height = Style::Notes.height(ABOUT_NOTES, width) + s(10 + BUTTON);
+            place(c.about_notes, left, bottom - height, width, height);
+            let wide = paint::text_width(QUIT, Font::Bold) + s(36);
+            let (x, y) = (left + s(paint::PADDING), bottom - s(12 + BUTTON));
+            place(c.quit, x, y, wide, s(BUTTON));
         }
     }
 
     fn show_selected_page(&mut self) {
         // SAFETY: handles from `new`.
         unsafe {
-            let current = SendMessageW(self.tab, TCM_GETCURSEL, 0, 0) as usize;
+            let current = SendMessageW(self.tabs, TCM_GETCURSEL, 0, 0) as usize;
             for (i, page) in self.pages.into_iter().enumerate() {
                 ShowWindow(page, if i == current { SW_SHOWNA } else { SW_HIDE });
             }
+            InvalidateRect(self.tabs, null(), 0);
         }
     }
 
@@ -748,20 +997,19 @@ impl App {
         if self.closing {
             return;
         }
-        if let Err(e) = self.try_sync() {
-            self.client = None; // reopened on the next run
-            self.engine.session_lost();
-            self.reports.clear();
-            self.show_reports();
-            set_text(
-                self.controls.status,
-                &format!(
-                    "The Windows Wi-Fi service is not available (error {}).",
-                    e.code
-                ),
-            );
-        } else {
-            self.show_reports();
+        let status = match self.try_sync() {
+            Ok(()) => self.status_line(),
+            Err(e) => {
+                self.client = None; // reopened on the next run
+                self.engine.session_lost();
+                self.reports.clear();
+                let code = e.code;
+                format!("The Windows Wi-Fi service is not available (error {code}).")
+            }
+        };
+        set_text(self.controls.status, &status);
+        for ((tweak, name, _), switch) in TWEAKS.into_iter().zip(self.controls.tweaks) {
+            set_text(switch, &format!("{name}\n{}", self.about_tweak(tweak)));
         }
         self.update_tray();
     }
@@ -806,266 +1054,360 @@ impl App {
             self.engine.release_all(&client);
             self.mark_autoconfig(self.engine.holds_autoconfig());
         }
-        if std::mem::take(&mut self.in_tray) {
+        if take(&mut self.in_tray) {
             // SAFETY: identifies the icon we added by window and number.
             unsafe { Shell_NotifyIconW(NIM_DELETE, &self.tray_data()) };
         }
     }
 
-    // --- Status tab ---
-
+    /// The adapter to look at: the one that is connected. If several are, the
+    /// one that Windows uses for the internet.
     fn report(&self) -> Option<&Report> {
-        self.reports
-            .iter()
-            .find(|r| Some(r.adapter.id) == self.selected)
-    }
-
-    fn adapter_picked(&mut self) {
-        // SAFETY: handle from `new`.
-        let i = unsafe { SendMessageW(self.controls.adapters, CB_GETCURSEL, 0, 0) };
-        if let Some((id, _)) = self.listed.get(i as usize) {
-            self.selected = Some(*id);
-            self.show_reports();
-        }
-    }
-
-    fn show_reports(&mut self) {
-        let found: Vec<_> = self
-            .reports
-            .iter()
-            .map(|r| (r.adapter.id, r.adapter.name.clone()))
-            .collect();
-        if self.report().is_none() {
-            // Prefer the adapter that is actually in use.
-            self.selected = self
-                .reports
-                .iter()
-                .find(|r| r.adapter.link == Link::Connected)
-                .or(self.reports.first())
-                .map(|r| r.adapter.id);
-        }
-        if found != self.listed || found.is_empty() {
-            self.listed = found;
-            self.fill_in_adapters();
-        }
-
-        let report = self.report();
-        for (i, tweak) in Tweak::ALL.into_iter().enumerate() {
-            let value = report.and_then(|r| r.values[i]);
-            let (icon, word) = match value {
-                None => (&self.icons.inactive, "n/a"),
-                Some(on) => (
-                    if on == tweak.active_value() {
-                        &self.icons.active
-                    } else {
-                        &self.icons.inactive
-                    },
-                    if on { "on" } else { "off" },
-                ),
-            };
-            let name = match tweak {
-                Tweak::Autoconfig => "Autoconfig",
-                Tweak::BackgroundScan => "Background scan",
-                Tweak::StreamingMode => "Streaming mode",
-            };
-            set_text(self.controls.row_texts[i], &format!("{name} [ {word} ]"));
-            // SAFETY: the control and the icon are both alive.
-            unsafe { SendMessageW(self.controls.row_icons[i], STM_SETICON, icon.0 as WPARAM, 0) };
-        }
-        set_text(self.controls.status, &self.status_line());
-    }
-
-    fn status_line(&self) -> String {
-        let Some(report) = self.report() else {
-            return "No Wi-Fi adapter found.".into();
+        let connected = || {
+            let reports = self.reports.iter();
+            reports.filter(|r| r.adapter.link == Link::Connected)
         };
-        let link = match report.adapter.link {
-            Link::Connected => "Connected",
-            Link::Connecting => "Connecting\u{2026}",
-            Link::Disconnected => "Not connected. Tweaks apply once Wi-Fi connects.",
-            Link::NotReady => "The adapter is turned off or not ready.",
-        };
-        if self.autoconfig_left_off && !self.elevated {
-            "Autoconfig was left off. Run this app as administrator once to restore it.".into()
-        } else if let Some(e) = report.refused {
-            format!("{link}. Windows refused a change (error {}).", e.code)
-        } else {
-            link.into()
+        if connected().count() > 1 {
+            let in_use = connected().find(|r| measure::is_in_use(r.adapter.id));
+            return in_use.or(connected().next());
         }
+        connected().next().or(self.reports.first())
     }
 
-    fn fill_in_adapters(&self) {
-        let list = self.controls.adapters;
-        // SAFETY: the strings outlive each call; the control copies them.
-        unsafe {
-            SendMessageW(list, CB_RESETCONTENT, 0, 0);
-            for (_, name) in &self.listed {
-                SendMessageW(list, CB_ADDSTRING, 0, wide(name).as_ptr() as LPARAM);
-            }
-            let i = self
-                .listed
-                .iter()
-                .position(|(id, _)| Some(*id) == self.selected);
-            SendMessageW(list, CB_SETCURSEL, i.unwrap_or(usize::MAX), 0);
-            EnableWindow(list, i32::from(!self.listed.is_empty()));
-        }
-    }
-
-    // --- Settings tab ---
+    // --- Settings ---
 
     fn fill_in_settings(&self) {
         let c = &self.controls;
+        for ((theme, _), button) in THEMES.into_iter().zip(c.themes) {
+            tick(button, theme == self.settings.theme);
+        }
         tick(c.with_windows, self.starts_with_windows);
         tick(c.minimized, self.settings.start_minimized);
-        for (i, tweak) in Tweak::ALL.into_iter().enumerate() {
-            tick(c.choices[i], self.settings.choices.wants(tweak));
+        for ((tweak, ..), switch) in TWEAKS.into_iter().zip(c.tweaks) {
+            tick(switch, self.settings.choices.wants(tweak));
+            let allowed = tweak != Tweak::Autoconfig || self.elevated;
+            // SAFETY: handle from `new`.
+            unsafe { EnableWindow(switch, i32::from(allowed)) };
         }
-        // SAFETY: handle from `new`.
-        unsafe { EnableWindow(c.choices[0], i32::from(self.elevated)) };
-        self.update_save_button();
     }
 
-    /// What the checkboxes currently say.
+    /// What the switches and themes currently say.
     fn ticked(&self) -> (Settings, bool) {
         let c = &self.controls;
+        let wants = |tweak| {
+            let mut tweaks = TWEAKS.into_iter().zip(c.tweaks);
+            tweaks.any(|((t, ..), switch)| t == tweak && is_ticked(switch))
+        };
+        let mut themes = THEMES.into_iter().zip(c.themes);
+        let theme = themes.find(|(_, button)| is_ticked(*button));
         let settings = Settings {
             choices: Choices {
-                disable_autoconfig: is_ticked(c.choices[0]),
-                disable_background_scan: is_ticked(c.choices[1]),
-                enable_streaming_mode: is_ticked(c.choices[2]),
+                disable_autoconfig: wants(Tweak::Autoconfig),
+                disable_background_scan: wants(Tweak::BackgroundScan),
+                enable_streaming_mode: wants(Tweak::StreamingMode),
             },
             start_minimized: is_ticked(c.minimized),
+            theme: theme.map_or(self.settings.theme, |((theme, _), _)| theme),
         };
         (settings, is_ticked(c.with_windows))
     }
 
-    fn has_changes(&self) -> bool {
-        self.ticked() != (self.settings, self.starts_with_windows)
-    }
-
-    fn update_save_button(&self) {
-        // SAFETY: handle from `new`.
-        unsafe { EnableWindow(self.controls.save, i32::from(self.has_changes())) };
-    }
-
+    /// Something was switched or picked. That applies at once.
     fn save(&mut self) -> Result<(), Error> {
-        // SAFETY: handle from `new`.
-        let page = unsafe { SendMessageW(self.tab, TCM_GETCURSEL, 0, 0) } as usize;
-        if page != PAGE_SETTINGS || !self.has_changes() {
-            return Ok(()); // Enter was pressed with nothing to save
-        }
         let (settings, with_windows) = self.ticked();
-        self.store.save(&settings)?;
-        self.settings = settings;
-        self.store
-            .set_starts_with_windows(&self.exe, with_windows)?;
-        self.starts_with_windows = with_windows;
-        // SAFETY: a disabled button must not keep the keyboard focus.
-        unsafe { SetFocus(self.tab) };
-        self.update_save_button();
+        let mut result = Ok(());
+        if settings != self.settings {
+            result = self.store.save(&settings);
+            if result.is_ok() {
+                self.settings = settings;
+            }
+        }
+        if with_windows != self.starts_with_windows {
+            let saved = self.store.set_starts_with_windows(&self.exe, with_windows);
+            if saved.is_ok() {
+                self.starts_with_windows = with_windows;
+            }
+            result = result.and(saved);
+        }
+        self.fill_in_settings(); // takes back what could not be saved
+        self.dress(false);
         self.sync();
-        Ok(())
+        result
     }
 
-    // --- Lag check tab ---
+    /// What a tweak does, or why it currently doesn't.
+    fn about_tweak(&self, tweak: Tweak) -> &'static str {
+        let (_, _, about) = TWEAKS[TWEAKS.iter().position(|(t, ..)| *t == tweak).unwrap_or(0)];
+        let wanted = self.settings.choices.wants(tweak);
+        let Some(report) = self.report() else {
+            return about;
+        };
+        match report.values[tweak as usize] {
+            _ if tweak == Tweak::Autoconfig && !self.elevated => NEEDS_ADMINISTRATOR,
+            _ if report.adapter.link != Link::Connected && wanted => WAITING,
+            _ if report.adapter.link != Link::Connected => about,
+            None => NOT_SUPPORTED,
+            Some(value) if (value == tweak.active_value()) == wanted => about,
+            Some(_) if wanted => REFUSED,
+            Some(_) => SOMEONE_ELSE,
+        }
+    }
+
+    /// How many tweaks are in effect, if Wi-Fi is connected.
+    fn active_tweaks(&self) -> Option<usize> {
+        let report = self
+            .report()
+            .filter(|r| r.adapter.link == Link::Connected)?;
+        let values = Tweak::ALL.into_iter().zip(report.values);
+        Some(
+            values
+                .filter(|(tweak, value)| *value == Some(tweak.active_value()))
+                .count(),
+        )
+    }
+
+    fn status_line(&self) -> String {
+        let Some(report) = self.report() else {
+            return "No Wi-Fi card found.".into();
+        };
+        if self.autoconfig_left_off && !self.elevated {
+            return "Autoconfig was left off. Run Lagnosis as administrator once to restore it."
+                .into();
+        }
+        match (report.adapter.link, report.refused) {
+            (Link::NotReady, _) => "Your Wi-Fi card is turned off or not ready.".into(),
+            (Link::Disconnected, _) => "Not connected. Tweaks apply once Wi-Fi connects.".into(),
+            (Link::Connecting, _) => "Connecting\u{2026}".into(),
+            (Link::Connected, Some(e)) => format!("Windows refused a change (error {}).", e.code),
+            (Link::Connected, None) => {
+                let tweaks = tweaks_active(self.active_tweaks().unwrap_or(0));
+                format!("{tweaks} on {}.", report.adapter.name)
+            }
+        }
+    }
+
+    // --- Lag check ---
 
     fn start_or_stop_check(&mut self) {
-        self.bars = Default::default();
-        self.result = None;
-        self.show_buttons(false);
         if self.check.is_some() {
-            return self.end_check(CHECK_TITLE, CHECK_INTRO);
+            self.end_check();
+            return self.show_last();
         }
-        let connected = self
-            .report()
-            .filter(|r| r.adapter.link == Link::Connected)
-            .map(|r| r.adapter.id);
-        let Some(id) = connected else {
-            return self.end_check("Not connected", "Connect to Wi-Fi first, then check again.");
+        let connected = self.report().map(|r| r.adapter.clone());
+        let Some(adapter) = connected.filter(|a| a.link == Link::Connected) else {
+            let story = "You are not connected\nConnect to your Wi-Fi first, then try again.";
+            return self.show(View::Message, story, "");
         };
-        let (send, receive) = mpsc::channel();
+        let (id, (send, receive)) = (adapter.id, mpsc::channel());
         thread::spawn(move || {
             let result = measure::run(id, |target, ping| {
                 send.send(Progress::Ping(target, ping)).is_ok()
             });
             let _ = send.send(Progress::Done(result)); // nobody listens after Stop
         });
-        self.check = Some(receive);
-        set_text(self.controls.check, "&Stop");
+        self.check = Some(Check {
+            adapter,
+            progress: receive,
+            pings: Default::default(),
+        });
+        self.emblem = IN_STEP;
         // SAFETY: valid window owned by this thread.
-        unsafe { SetTimer(self.window, TIMER_CHECK, 250, None) };
+        unsafe {
+            SetTimer(self.window, TIMER_CHECK, 250, None);
+            let mut animate = 1;
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
+            if animate != 0 {
+                SetTimer(self.window, TIMER_PULSE, 40, None);
+            }
+        }
         self.follow_check();
     }
 
     /// Shows what the running check has seen so far, or its result.
     fn follow_check(&mut self) {
-        let Some(check) = &self.check else { return };
+        let Some(check) = &mut self.check else { return };
         let mut result = None;
-        for progress in check.try_iter() {
+        for progress in check.progress.try_iter() {
             match progress {
-                Progress::Ping(target, ping) => {
-                    let bars = &mut self.bars[target];
-                    let second = ping.at as usize;
-                    if bars.len() <= second {
-                        bars.resize(second + 1, 0.0);
-                    }
-                    bars[second] = bars[second].max(ping.ms.unwrap_or(f32::INFINITY));
-                }
+                Progress::Ping(target, ping) => check.pings[target].push(ping),
                 Progress::Done(r) => result = Some(r),
             }
         }
         match result {
             None => {
-                let left = (measure::LENGTH.as_secs() as usize).saturating_sub(self.bars[0].len());
-                self.show_check(
-                    &format!("Checking\u{2026} {left} s left"),
-                    "The taller a bar, the longer the reply took. You can hide this window \
-                     meanwhile.",
+                let left = match measure::LENGTH.as_secs() - check.passed() as u64 {
+                    1 => "1 second".into(),
+                    n => format!("{n} seconds"),
+                };
+                let story = format!(
+                    "Checking\n{left} left. You can hide this window and keep using your PC, \
+                     just not for downloads."
                 );
+                self.show(View::Running, &story, "");
             }
             Some(Ok(recording)) => {
-                let verdict = Verdict::of(&recording);
-                let card = self.report().map_or("unknown", |r| &r.adapter.name);
-                self.result = Some(verdict.report(card));
-                self.end_check(verdict.headline(), &verdict.details());
-                self.show_buttons(verdict.fixable());
+                let adapter = check.adapter.clone();
+                let mut verdict = Verdict::of(recording);
+                if let Some((before, last)) = &self.last {
+                    if before.id == adapter.id {
+                        verdict = verdict.after(last);
+                    }
+                }
+                self.last = Some((adapter, verdict));
+                self.end_check();
+                self.show_last();
             }
-            Some(Err(e)) => self.end_check("The check could not run", &format!("{e}.")),
+            Some(Err(e)) => {
+                self.end_check();
+                self.show(View::Message, &format!("The check could not run\n{e}."), "");
+            }
         }
     }
 
-    fn end_check(&mut self, headline: &str, details: &str) {
+    fn end_check(&mut self) {
         self.check = None;
         // SAFETY: valid window owned by this thread.
-        unsafe { KillTimer(self.window, TIMER_CHECK) };
-        set_text(self.controls.check, "&Start");
-        self.show_check(headline, details);
-    }
-
-    fn show_check(&self, headline: &str, details: &str) {
-        set_text(self.controls.headline, headline);
-        set_text(self.controls.details, details);
-        for graph in self.controls.graphs {
-            // SAFETY: handle from `new`.
-            unsafe { InvalidateRect(graph, null(), 0) };
+        unsafe {
+            KillTimer(self.window, TIMER_CHECK);
+            KillTimer(self.window, TIMER_PULSE);
         }
     }
 
-    fn show_buttons(&self, fixable: bool) {
-        // SAFETY: handles from `new`.
-        unsafe {
-            EnableWindow(self.controls.copy, i32::from(self.result.is_some()));
-            ShowWindow(self.controls.fix, if fixable { SW_SHOWNA } else { SW_HIDE });
+    /// Lets the symbol follow the replies: its right half is as late as the
+    /// slowest one within this second.
+    fn pulse(&mut self) {
+        let newest = self.rows.iter().filter_map(|row| row.bars.last());
+        let counting = newest.filter(|bar| bar.counts);
+        let slowest = counting.max_by(|a, b| a.height.total_cmp(&b.height));
+        let (lag, tone) = slowest.map_or((0.0, Tone::Quick), |bar| {
+            (bar.height.min(1.0), Tone::of(bar))
+        });
+        let way = lag - self.emblem.lag;
+        if way.abs() > 0.01 || tone != self.emblem.tone {
+            self.emblem = Emblem {
+                lag: self.emblem.lag + 0.3 * way,
+                tone,
+            };
+            // SAFETY: handle from `new`.
+            unsafe { InvalidateRect(self.controls.emblem, null(), 0) };
+        }
+    }
+
+    /// Shows the last result, or what the check is about if there is none.
+    fn show_last(&mut self) {
+        let Some((_, v)) = &self.last else {
+            return self.show(View::Start, INTRO, "");
+        };
+        let (story, next) = (format!("{}\n{}", v.headline(), v.why()), v.next_step());
+        self.show(View::Result, &story, next);
+    }
+
+    /// Shows a headline with a text below it, and maybe what to do next.
+    fn show(&mut self, view: View, story: &str, next: &str) {
+        self.view = view;
+        self.rows = self.rows();
+        self.emblem = match (view, &self.last) {
+            (View::Running, _) => self.emblem, // moves by itself
+            (_, Some((_, v))) if view.is_after_a_check() => sign_of(v),
+            _ => Emblem {
+                lag: 1.0,
+                tone: Tone::Faint,
+            },
+        };
+        let c = &self.controls;
+        let with_graphs = view == View::Running || view.is_after_a_check();
+        set_text(if with_graphs { c.story } else { c.welcome }, story);
+        let next = if next.is_empty() {
+            String::new()
+        } else {
+            format!("Next step\n{next}")
+        };
+        set_text(c.next, &next);
+        set_text(c.legend, &legend(&self.rows));
+        let check = match view {
+            View::Start => "&Start check",
+            View::Message => "&Try again",
+            View::Running => "&Stop",
+            View::Result | View::Fixed => "&Check again",
+        };
+        set_text(c.check, check);
+        for (row, control) in self.rows.iter().zip(c.rows) {
+            let rating = row
+                .rating
+                .map(|rating| format!("{rating:?}"))
+                .unwrap_or_default();
+            let mut text = vec![row.name, &rating, &row.numbers];
+            text.retain(|part| !part.is_empty());
+            set_text(control, &text.join(", "));
+        }
+        for control in [c.emblem, c.progress, c.rows[0], c.rows[1]] {
+            // SAFETY: handle from `new`.
+            unsafe { InvalidateRect(control, null(), 0) };
+        }
+        self.lay_out_check();
+    }
+
+    /// How the Wi-Fi and the internet do, as far as this view shows that.
+    fn rows(&self) -> [Row; 2] {
+        let ([wifi, internet], numbers, ratings) = match (self.view, &self.check, &self.last) {
+            (View::Running, Some(check), _) => {
+                let pings = check.pings.each_ref().map(|pings| &pings[..]);
+                let numbers = usual(pings).map(|ms| match ms {
+                    Some(ms) => format!("{:.0} ms", ms.max(1.0)),
+                    None => String::new(),
+                });
+                (graphs(pings), numbers, [None; 2])
+            }
+            (view, _, Some((_, v))) if view.is_after_a_check() => {
+                let parts = [v.wifi, v.internet];
+                let numbers = parts.map(|part| match part {
+                    Some(part) => part.to_string(),
+                    None => "no answer".into(),
+                });
+                (
+                    v.graphs(),
+                    numbers,
+                    parts.map(|part| part.map(|part| part.rating)),
+                )
+            }
+            _ => return Default::default(),
+        };
+        let [first, second] = numbers;
+        [
+            ("Wi-Fi", ratings[0], first, wifi),
+            ("Internet", ratings[1], second, internet),
+        ]
+        .map(|(name, rating, numbers, bars)| Row {
+            name,
+            rating,
+            numbers,
+            bars,
+        })
+    }
+
+    /// Paints what only the app knows about.
+    unsafe fn draw(&self, item: &DRAWITEMSTRUCT) {
+        let (dc, area) = (item.hDC, &item.rcItem);
+        match item.CtlID as i32 {
+            ID_EMBLEM => paint::emblem(dc, area, self.emblem),
+            ID_PROGRESS => {
+                let passed = self.check.as_ref().map_or(0.0, Check::passed);
+                paint::progress(dc, area, passed / measure::LENGTH.as_secs_f32());
+            }
+            _ => {
+                let which = usize::from(item.hwndItem == self.controls.rows[1]);
+                paint::row(dc, area, &self.rows[which]);
+            }
         }
     }
 
     fn copy_result(&mut self) {
-        let Some(result) = &self.result else { return };
-        let copied = copy_text(self.window, result);
-        set_text(
-            self.controls.copy,
-            if copied { "Copied" } else { "Try again" },
-        );
+        let Some((adapter, verdict)) = &self.last else {
+            return;
+        };
+        let copied = copy_text(self.window, &verdict.report(&adapter.name));
+        let answer = if copied { "Copied" } else { "Try again" };
+        set_text(self.controls.copy, answer);
         // SAFETY: valid window owned by this thread.
         unsafe { SetTimer(self.window, TIMER_COPIED, 2000, None) };
     }
@@ -1076,75 +1418,30 @@ impl App {
         settings.choices.disable_background_scan = true;
         self.store.save(&settings)?;
         self.settings = settings;
-        // Any other tick that is not saved yet stays as it is.
-        tick(self.controls.choices[Tweak::BackgroundScan as usize], true);
-        self.update_save_button();
+        self.fill_in_settings();
         // SAFETY: a hidden button must not keep the keyboard focus.
         unsafe { SetFocus(self.controls.check) };
-        self.show_buttons(false);
         self.sync();
 
-        let scan = self
+        let values = self
             .report()
-            .and_then(|r| r.values[Tweak::BackgroundScan as usize]);
-        if scan == Some(false) {
-            self.show_check(
-                "Windows has stopped these scans",
-                "Check again to see whether the lag is gone.\n\nThis works while the app runs. \
-                 Closing the window only hides it next to the clock.\n\nTo have it after every \
-                 restart too, tick \u{201c}Start with Windows\u{201d} in Settings and save.",
-            );
+            .map(|r| r.values[Tweak::BackgroundScan as usize]);
+        if values == Some(Some(Tweak::BackgroundScan.active_value())) {
+            let restart = if self.starts_with_windows {
+                ""
+            } else {
+                " To have that after every restart too, turn on Start with Windows in Settings."
+            };
+            let story =
+                format!("Those scans are off now\nThey stay off while Lagnosis runs.{restart}");
+            let next = "Check again to see whether the lag is gone.";
+            self.show(View::Fixed, &story, next);
+            self.emblem = IN_STEP;
         } else {
-            self.show_check("That didn't work", "The Status tab shows why.");
+            let story = "That didn't work\nThe Settings page shows why.";
+            self.show(View::Fixed, story, "");
         }
         Ok(())
-    }
-
-    /// One bar per second, orange if the lag in it would be noticeable.
-    unsafe fn draw_graph(&self, item: &DRAWITEMSTRUCT) {
-        let [router, one, other] = &self.bars;
-        let (name, bars, slow) = if item.hwndItem == self.controls.graphs[0] {
-            ("Wi-Fi", router.clone(), SLOW)
-        } else {
-            // What only one server shows has nothing to do with the connection.
-            let both = one.iter().zip(other).map(|(a, b)| a.min(*b));
-            ("Internet", both.collect(), SLOW_INTERNET)
-        };
-
-        let (dc, area) = (item.hDC, item.rcItem);
-        FillRect(dc, &area, GetSysColorBrush(COLOR_BTNFACE));
-        let brushes =
-            [GREEN, ORANGE].map(|[r, g, b]| CreateSolidBrush(u32::from_le_bytes([r, g, b, 0])));
-        let (width, height) = (area.right - area.left, area.bottom - area.top);
-        let x =
-            |second: usize| area.left + width * second as i32 / measure::LENGTH.as_secs() as i32;
-        for (second, ms) in bars.iter().enumerate() {
-            let tall = (ms / GRAPH_TOP * height as f32) as i32;
-            let bar = RECT {
-                left: x(second),
-                top: area.bottom - tall.clamp(height / 25, height),
-                right: x(second + 1),
-                bottom: area.bottom,
-            };
-            FillRect(dc, &bar, brushes[usize::from(*ms > slow)]);
-        }
-        for brush in brushes {
-            DeleteObject(brush);
-        }
-
-        let old_font = SelectObject(dc, self.font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        let name = wide(name);
-        let gap = height / 10;
-        TextOutW(
-            dc,
-            area.left + gap,
-            area.top,
-            name.as_ptr(),
-            name.len() as i32 - 1,
-        );
-        SelectObject(dc, old_font);
     }
 
     // --- Tray ---
@@ -1157,21 +1454,10 @@ impl App {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = WM_TRAY;
-        data.hIcon = self.icons.app_small.0;
-        let state = match self.report() {
-            Some(r) if r.adapter.link == Link::Connected => {
-                let active = Tweak::ALL
-                    .into_iter()
-                    .zip(r.values)
-                    .filter(|&(t, v)| v == Some(t.active_value()))
-                    .count();
-                match active {
-                    0 => "No tweaks active".to_owned(),
-                    1 => "1 tweak active".to_owned(),
-                    n => format!("{n} tweaks active"),
-                }
-            }
-            _ => "Wi-Fi not connected".to_owned(),
+        data.hIcon = self.icons.small.0;
+        let state = match self.active_tweaks() {
+            Some(active) => tweaks_active(active),
+            None => "Wi-Fi not connected".into(),
         };
         let tip = wide(&format!("Lagnosis\n{state}"));
         data.szTip[..tip.len()].copy_from_slice(&tip);
@@ -1195,41 +1481,51 @@ impl App {
     }
 }
 
-fn scale(n: i32, dpi: u32) -> i32 {
-    (n * dpi as i32 + 48) / 96
-}
-
-unsafe fn message_font(dpi: u32, bold: bool) -> HFONT {
-    let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
-    let size = size_of::<NONCLIENTMETRICSW>() as u32;
-    metrics.cbSize = size;
-    SystemParametersInfoForDpi(
-        SPI_GETNONCLIENTMETRICS,
-        size,
-        (&raw mut metrics).cast(),
-        0,
-        dpi,
-    );
-    if bold {
-        metrics.lfMessageFont.lfWeight = FW_SEMIBOLD as i32;
+fn tweaks_active(number: usize) -> String {
+    match number {
+        0 => "No tweaks active".into(),
+        1 => "1 tweak active".into(),
+        n => format!("{n} tweaks active"),
     }
-    CreateFontIndirectW(&metrics.lfMessageFont)
 }
 
-unsafe extern "system" fn set_font(control: HWND, font: LPARAM) -> BOOL {
-    SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
-    1
+/// How the symbol sums up a result.
+fn sign_of(v: &Verdict) -> Emblem {
+    let ratings = [v.wifi, v.internet]
+        .into_iter()
+        .flatten()
+        .map(|part| part.rating);
+    let tone = match (v.cause, ratings.max()) {
+        (Cause::NoLag, _) => {
+            return Emblem {
+                tone: Tone::Good,
+                ..IN_STEP
+            }
+        }
+        (Cause::Disconnected | Cause::NoInternet, _) | (_, None) => Tone::Faint,
+        (_, Some(Rating::Poor)) => Tone::Bad,
+        _ => Tone::Late,
+    };
+    Emblem { lag: 1.0, tone }
+}
+
+/// Names the colours in the graphs, in the order that `paint::legend` expects.
+fn legend(rows: &[Row; 2]) -> String {
+    let excused = |row: &Row| row.bars.iter().any(|bar| !bar.counts);
+    let grey = match rows.each_ref().map(excused) {
+        [true, _] => ", harmless", // the router was just too busy for pings
+        [false, true] => ", due to the Wi-Fi",
+        [false, false] => "",
+    };
+    format!("in time, late, lost{grey}")
 }
 
 /// Leaves unchanged text alone, which avoids flicker.
 fn set_text(control: HWND, text: &str) {
-    let text = wide(text);
-    let mut current = [0u16; 256];
-    // SAFETY: the buffer's real length is passed, and `text` is NUL-terminated.
+    // SAFETY: one of our own controls, and the text is NUL-terminated.
     unsafe {
-        let len = GetWindowTextW(control, current.as_mut_ptr(), current.len() as i32) as usize;
-        if current[..len] != text[..text.len() - 1] {
-            SetWindowTextW(control, text.as_ptr());
+        if text_of(control) != text {
+            SetWindowTextW(control, wide(text).as_ptr());
         }
     }
 }
@@ -1260,15 +1556,15 @@ fn copy_text(window: HWND, text: &str) -> bool {
     }
 }
 
-fn tick(checkbox: HWND, on: bool) {
+fn tick(option: HWND, on: bool) {
     let state = if on { BST_CHECKED } else { BST_UNCHECKED };
     // SAFETY: plain message to one of our own controls.
-    unsafe { SendMessageW(checkbox, BM_SETCHECK, state as WPARAM, 0) };
+    unsafe { SendMessageW(option, BM_SETCHECK, state as WPARAM, 0) };
 }
 
-fn is_ticked(checkbox: HWND) -> bool {
+fn is_ticked(option: HWND) -> bool {
     // SAFETY: plain message to one of our own controls.
-    unsafe { SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT }
+    unsafe { SendMessageW(option, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT }
 }
 
 fn is_elevated() -> bool {
@@ -1293,6 +1589,27 @@ fn is_elevated() -> bool {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_have_room_for_their_text() {
+        let mut look = Look::get();
+        look.load_fonts();
+        look.set();
+        let others = [
+            NEEDS_ADMINISTRATOR,
+            WAITING,
+            NOT_SUPPORTED,
+            REFUSED,
+            SOMEONE_ELSE,
+        ];
+        let texts = TWEAKS.into_iter().map(|(_, _, about)| about);
+        for text in texts.chain(others) {
+            let width = paint::text_width(text, Font::Small);
+            assert!(width <= WIDTH - 2 * 14 - 36 - 12, "{text}: {width}");
+        }
+        look.delete_fonts();
+    }
 }

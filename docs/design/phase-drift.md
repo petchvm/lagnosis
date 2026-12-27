@@ -1,0 +1,13 @@
+# Phase Drift
+
+Everything begins with an interval. A single point, and around it rings that follow at exactly equal distance, each one a promise that the next will come on time. Phase Drift holds that regularity is the quietest form of trust, and that nobody notices it until it slips. Its one gesture is a cut: a clean, straight line through a field of perfect circles, after which one part arrives a step later than the rest. Nothing is broken and nothing is missing. Every ring still exists, but it now meets a gap where its other half should be, and the eye feels the error long before the mind can name it.
+
+Colour carries time. Cool tones belong to what is punctual, one warm tone to what is late, and the two never blend. The ground is deep, matte and even, like ink pressed into heavy paper, so that the displaced part seems to glow without any effect to help it. These tones are calibrated with painstaking attention, compared side by side and corrected by a hair, until each keeps its weight at the size of a wall as well as at the size of a fingernail.
+
+A single measure governs everything. The width of a ring is the width of the space beside it, and every margin, radius and hairline is a multiple of that width. The same figure has to survive from the monumental to the minute, so it is never merely reduced. It is redrawn for each size, line by line and edge by edge, by someone who has done this for a lifetime. The labour behind it takes countless hours and leaves no trace, apart from the impression that it could not be any other way.
+
+The composition is calm with one event in it. Large fields stay empty, repetition is patient, and the displacement happens in exactly one place. Series are allowed, because a drift is best understood in steps: the same figure again and again, a little further out of phase each time, like plates from an atlas of a phenomenon that cannot be photographed. Order does the talking, and the exception is given all the room it needs.
+
+Words behave like the engraving on an instrument. They are few, small and plain, set on the same measure as the rings, and they name things without explaining them. Figures stand where a scale would have its marks. No sentence tells the viewer what to see.
+
+What remains has to look meticulously crafted, the product of deep expertise at the very top of the field. Edges are crisp at any distance, curves close without a flaw, and alignments hold to the last unit. If a viewer cannot say why the piece feels precise, but would notice at once if a single ring were moved, the execution has reached the level it was after.

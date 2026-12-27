@@ -10,11 +10,39 @@ use crate::engine::{Choices, Error};
 const APP_KEY: &str = r"Software\Lagnosis";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Lagnosis";
+const COLOURS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub choices: Choices,
     pub start_minimized: bool,
+    pub theme: Theme,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    /// Light or dark, as set in Windows.
+    #[default]
+    MatchWindows,
+    Light,
+    Dark,
+    GruvboxLight,
+    GruvboxDark,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 5] = [
+        Theme::MatchWindows,
+        Theme::Light,
+        Theme::Dark,
+        Theme::GruvboxLight,
+        Theme::GruvboxDark,
+    ];
+}
+
+/// Whether Windows is set to show apps in dark mode.
+pub fn windows_is_dark() -> bool {
+    read_number(COLOURS_KEY, "AppsUseLightTheme") == Some(0)
 }
 
 pub struct Store {
@@ -45,6 +73,9 @@ impl Store {
                 enable_streaming_mode: flag("EnableStreamingMode", d.choices.enable_streaming_mode),
             },
             start_minimized: flag("StartMinimized", d.start_minimized),
+            theme: read_number(&self.app_key, "Theme")
+                .and_then(|n| Theme::ALL.get(n as usize).copied())
+                .unwrap_or(d.theme),
         }
     }
 
@@ -52,7 +83,8 @@ impl Store {
         self.set_flag("DisableAutoconfig", s.choices.disable_autoconfig)?;
         self.set_flag("DisableBackgroundScan", s.choices.disable_background_scan)?;
         self.set_flag("EnableStreamingMode", s.choices.enable_streaming_mode)?;
-        self.set_flag("StartMinimized", s.start_minimized)
+        self.set_flag("StartMinimized", s.start_minimized)?;
+        self.set_number("Theme", s.theme as u32)
     }
 
     /// Set while we have autoconfig switched off, so that the next start can
@@ -96,30 +128,37 @@ impl Store {
     }
 
     fn flag(&self, name: &str) -> Option<bool> {
-        let (mut value, mut size) = (0u32, 4u32);
-        // SAFETY: RRF_RT_REG_DWORD limits the write to the 4 bytes of `value`.
-        let code = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                wide(&self.app_key).as_ptr(),
-                wide(name).as_ptr(),
-                RRF_RT_REG_DWORD,
-                null_mut(),
-                (&raw mut value).cast(),
-                &mut size,
-            )
-        };
-        (code == 0).then_some(value != 0)
+        read_number(&self.app_key, name).map(|n| n != 0)
     }
 
     fn set_flag(&self, name: &str, on: bool) -> Result<(), Error> {
-        let value = u32::from(on);
+        self.set_number(name, on.into())
+    }
+
+    fn set_number(&self, name: &str, value: u32) -> Result<(), Error> {
         write(&self.app_key, name, REG_DWORD, (&raw const value).cast(), 4)
     }
 }
 
 fn command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
+}
+
+fn read_number(key: &str, name: &str) -> Option<u32> {
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY: RRF_RT_REG_DWORD limits the write to the 4 bytes of `value`.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    (code == 0).then_some(value)
 }
 
 fn read_string(key: &str, name: &str) -> Option<String> {
@@ -204,6 +243,7 @@ mod tests {
         assert!(!s.choices.disable_autoconfig);
         assert!(!s.choices.enable_streaming_mode);
         assert!(!s.start_minimized);
+        assert_eq!(s.theme, Theme::MatchWindows);
     }
 
     #[test]
@@ -216,9 +256,14 @@ mod tests {
                 enable_streaming_mode: true,
             },
             start_minimized: true,
+            theme: Theme::GruvboxDark,
         };
         scratch.0.save(&s).unwrap();
         assert_eq!(scratch.0.load(), s);
+
+        // Such as one that a later version may add.
+        scratch.0.set_number("Theme", 7).unwrap();
+        assert_eq!(scratch.0.load().theme, Theme::MatchWindows);
     }
 
     #[test]

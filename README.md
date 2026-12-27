@@ -1,10 +1,15 @@
+<img src="docs/icon.png" alt="" width="80">
+
 # Lagnosis
 
 Windows tool that finds out why your Wi-Fi lags. It measures the connection for a
-minute and then names the most likely cause, which can be Windows, another program,
-the router, the Wi-Fi card or the internet connection itself.
+minute, names the most likely cause and tells you what to try next. The cause can be
+Windows, another program, the router, the Wi-Fi card or the internet connection itself.
 
-![Lagnosis after a check, showing one burst of lag and "Likely cause: Windows" as the result](docs/lag-check.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/result-dark.png">
+  <img src="docs/result-light.png" alt="Lagnosis after a check. The result is &quot;Windows is the problem&quot;, with a next step and a graph each for Wi-Fi and internet.">
+</picture>
 
 ## Usage
 
@@ -15,8 +20,9 @@ The file is not signed, so Windows will probably warn you about it ("More info",
 "Run anyway"). Smart App Control may block it altogether, and turning that off just
 for this is not worth it.
 
-Pause your downloads and press Start, preferably while the lag is happening. After 65
-seconds you have a result:
+Pause your downloads and press "Start check", preferably while the lag is happening.
+After 65 seconds you get a rating each for your Wi-Fi and your internet, a next step
+and one of these results:
 
 | Result | What it means |
 | --- | --- |
@@ -24,44 +30,56 @@ seconds you have a result:
 | A program | Something keeps asking Windows to scan, such as a Wi-Fi analyzer or the network list in the taskbar. |
 | Your router | It makes your card scan, which 802.11k allows. Look for a mesh or roaming option in the router's app, such as [Mesh Technology](https://community.tp-link.com/en/home/forum/topic/506350) on a TP-Link Deco. |
 | Your Wi-Fi card | It scans on its own. Try a newer driver. |
-| Router or another device | The lag is regular, but your PC was not scanning. Restart the router, then look for a device that is busy at the same pace. |
-| Your internet connection | The Wi-Fi is fine and the lag starts behind the router. |
-| Weak signal | The card can barely hear the router. |
-| Lag without a pattern | Probably interference or a busy network. The 5 GHz band may help. |
+| Your Wi-Fi | The signal is weak, the channel is crowded, the card saves power or it uses the 2.4 GHz band. If none of that fits, the result says so. |
+| Something in your network | The lag is regular, but your PC was not scanning. Restart the router, then look for a device that is busy at the same pace. |
+| This PC | It downloaded or uploaded a lot during the check, which can cause lag by itself. |
+| Your internet | The lag starts behind the router. |
+
+Once you have tried the next step, press "Check again". The new result is compared with
+the one before, and if nothing has changed, you get something else to try.
 
 If it finds nothing, run it again once the lag is back. If there is still nothing, look
 at the game's server or the PC itself.
 
 If a result looks wrong, open an [issue](../../issues) and include the text from "Copy
-result". It contains the name of your Wi-Fi card and the measurements, but not your
-network name or IP address.
+result". It contains the name of your Wi-Fi card, a few of its settings and the
+measurements, but not your network name or IP address.
 
-## Tweaks
+## Settings
 
-The Settings tab has three options that keep Windows from scanning. They are off by
-default and only apply while Lagnosis is running, so quitting restores the Windows
-defaults.
+Three tweaks keep Windows from scanning. They are off by default and only apply while
+Lagnosis is running, so quitting restores the Windows defaults.
 
-- "Disable background scan" is the one "Fix it" turns on.
-- "Enable streaming mode" is worth adding if some lag remains.
-- "Disable autoconfig" needs administrator rights and stops Windows from listing
-  networks at all. Best left off.
+- "Stop background scans" is the one "Fix it" turns on.
+- "Streaming mode" is worth adding if some lag remains.
+- "Stop autoconfig" needs administrator rights and stops Windows from listing networks
+  at all. Best left off.
 
-Closing the window only hides it in the tray, where you can right-click the icon to
-quit. With "Start with Windows", the tweaks are back after every reboot. Settings are
-stored under `HKCU\Software\Lagnosis`.
+Closing the window only hides it next to the clock. To quit, right-click the icon there
+or use the button on the About page. With "Start with Windows", the tweaks are back
+after every reboot.
+
+Lagnosis follows the light or dark mode of Windows. You can also pick one yourself, or
+Gruvbox in light or dark. Everything is stored under `HKCU\Software\Lagnosis`.
 
 ## How it works
 
-For 65 seconds, Lagnosis pings the router 25 times a second, and 1.1.1.1 and 8.8.8.8
-five times a second each. A Wi-Fi card cannot hear its own channel while it looks for
-other networks, so a scan shows up as a few seconds of slow replies. Windows reports
-the scans it carries out, and the list of nearby networks shows when the card was
-listening on other channels. Between the two, it is usually clear who started the scan.
+For 65 seconds, Lagnosis pings the router 25 times a second, about as often as a game
+talks to its server, and 1.1.1.1 and 8.8.8.8 five times a second each. On healthy Wi-Fi
+the router answers within 2 to 5 ms, and from 25 ms on a reply counts as late. One from
+the internet is late if it takes 30 ms longer than the quick ones, or more than 100 ms.
+From 2% late or 1% lost the rating is "Fair", and from 5% or 2% it is "Poor".
 
-If both servers slow down together while the router does not, the problem lies behind
-the router. The reverse does not count as lag, because some routers skip a few pings
-now and then while everything else keeps working.
+A Wi-Fi card cannot hear its own channel while it looks for other networks, so a scan
+shows up as a few seconds of slow replies. Windows reports the scans it carries out,
+and the list of nearby networks shows when the card was listening on other channels.
+Between the two, it is usually clear who started the scan. If there was none, the signal
+strength, the load on the channel, the power plan and the PC's own traffic are next.
+
+Pings to the internet have to cross the Wi-Fi first. What is slow at both ends is the
+Wi-Fi, and what is slow only beyond the router is the internet. The reverse does not
+count as lag, because some routers answer pings last while everything else keeps
+working.
 
 Windows treats the list of nearby networks as location data and may ask for your
 permission. The check also works without it, but then it cannot tell the router and
@@ -84,5 +102,9 @@ dependency is `windows-sys`.
 The idea goes back to [WLAN Optimizer](https://www.martin-majowski.de/), which Martin
 Majowski released in 2009. Lagnosis was written from scratch, shares no code with it
 and is not affiliated with its author.
+
+The Gruvbox themes use the colours of [Gruvbox](https://github.com/morhetz/gruvbox) by
+morhetz, in the [base16 version](https://github.com/dawikur/base16-gruvbox-scheme) by
+Dawid Kurek ([license](licenses/gruvbox.txt)).
 
 Released under the [MIT license](LICENSE).

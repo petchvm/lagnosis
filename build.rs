@@ -8,7 +8,7 @@ use std::path::Path;
 #[path = "src/icon.rs"]
 mod icon;
 
-const ICON_SIZES: [usize; 7] = [16, 20, 24, 32, 48, 64, 128];
+const ICON_SIZES: [usize; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
 const RT_VERSION: u32 = 16;
@@ -25,7 +25,7 @@ fn main() {
         "only 64-bit x86 Windows is supported"
     );
 
-    let icons: Vec<Vec<u8>> = ICON_SIZES.map(|s| icon::dib(s, icon::BLUE)).into();
+    let icons: Vec<Vec<u8>> = ICON_SIZES.map(icon::dib).into();
     let group = icon_group(&icons);
     let manifest = std::fs::read("app.manifest").expect("read app.manifest");
     let resources = vec![
@@ -44,7 +44,8 @@ fn icon_group(icons: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     push16(&mut out, &[0, 1, icons.len() as u16]);
     for (i, data) in icons.iter().enumerate() {
-        out.extend([ICON_SIZES[i] as u8, ICON_SIZES[i] as u8, 0, 0]);
+        let size = ICON_SIZES[i] as u8; // 0 stands for 256
+        out.extend([size, size, 0, 0]);
         push16(&mut out, &[1, 32]);
         out.extend((data.len() as u32).to_le_bytes());
         push16(&mut out, &[i as u16 + 1]);

@@ -54,6 +54,14 @@ impl Client {
         unsafe { self.query(id, wlan_intf_opcode_rssi) }
     }
 
+    /// The middle of the card's channel, in MHz. Windows only gives its number
+    /// here, and the 6 GHz band uses some of the low ones again.
+    pub fn frequency(&self, id: AdapterId) -> Result<u32, Error> {
+        // SAFETY: this opcode returns a ULONG.
+        let channel: u32 = unsafe { self.query(id, wlan_intf_opcode_channel_number)? };
+        Ok(if channel < 14 { 2407 } else { 5000 } + 5 * channel)
+    }
+
     /// Looks at the list of networks the card has heard. Windows refuses this
     /// without location access, because the list gives away where the PC is.
     pub fn nearby(&self, id: AdapterId) -> Result<Sighting, Error> {
@@ -84,18 +92,20 @@ impl Client {
             let first = (&raw const (*list).wlanBssEntries).cast::<WLAN_BSS_ENTRY>();
             let entries = (0..(*list).dwNumberOfItems as usize).map(|i| first.add(i));
             let own = entries.clone().find(|e| (**e).dot11Bssid == router);
-            let sighting = own.map(|own| Sighting {
-                far: entries
-                    .filter(|e| is_far((**e).ulChCenterFrequency, (*own).ulChCenterFrequency))
-                    .map(|e| system_time((*e).ullHostTimestamp))
-                    .collect(),
-                router_uses_80211k: has_element(
-                    std::slice::from_raw_parts(
-                        own.cast::<u8>().add((*own).ulIeOffset as usize),
-                        (*own).ulIeSize as usize,
-                    ),
-                    RADIO_MEASUREMENT,
-                ),
+            let sighting = own.map(|own| {
+                let announced = std::slice::from_raw_parts(
+                    own.cast::<u8>().add((*own).ulIeOffset as usize),
+                    (*own).ulIeSize as usize,
+                );
+                Sighting {
+                    far: entries
+                        .filter(|e| is_far((**e).ulChCenterFrequency, (*own).ulChCenterFrequency))
+                        .map(|e| system_time((*e).ullHostTimestamp))
+                        .collect(),
+                    router_uses_80211k: element(announced, RADIO_MEASUREMENT).is_some(),
+                    mhz: (*own).ulChCenterFrequency / 1000,
+                    busy: element(announced, CHANNEL_LOAD).and_then(busy),
+                }
             });
             WlanFreeMemory(list.cast());
             sighting.ok_or(Error {
@@ -143,9 +153,16 @@ pub struct Sighting {
     /// When each network far from our own channel was last heard.
     pub far: Vec<SystemTime>,
     pub router_uses_80211k: bool,
+    /// The middle of our own channel.
+    pub mhz: u32,
+    /// How much of the time the router finds that channel busy, up to 1. Not
+    /// every router says so.
+    pub busy: Option<f32>,
 }
 
-/// The number of the "RM Enabled Capabilities" element: 802.11k is in use.
+// Two of the elements in what a router announces. Officially they are called
+// "BSS Load" and "RM Enabled Capabilities", which means 802.11k is in use.
+const CHANNEL_LOAD: u8 = 11;
 const RADIO_MEASUREMENT: u8 = 70;
 
 /// Whether hearing one frequency (in kHz) means having left the other. Even
@@ -154,16 +171,25 @@ fn is_far(a: u32, b: u32) -> bool {
     a.abs_diff(b) > 160_000
 }
 
-/// Looks for an element in what a router announces about itself: a series of
-/// number, length and contents.
-fn has_element(mut elements: &[u8], wanted: u8) -> bool {
-    while let [number, length, rest @ ..] = elements {
+/// The contents of an element in what a router announces about itself: a series
+/// of number, length and contents.
+fn element(mut announced: &[u8], wanted: u8) -> Option<&[u8]> {
+    while let [number, length, rest @ ..] = announced {
+        let (contents, rest) = rest.split_at_checked(usize::from(*length))?;
         if *number == wanted {
-            return true;
+            return Some(contents);
         }
-        elements = rest.get(usize::from(*length)..).unwrap_or_default();
+        announced = rest;
     }
-    false
+    None
+}
+
+/// The number of connected devices comes first, in two bytes, then the load. A
+/// load of 0 means that the router doesn't measure it: what it sends by itself
+/// would already add up to more.
+fn busy(channel_load: &[u8]) -> Option<f32> {
+    let load = channel_load.get(2).filter(|load| **load > 0)?;
+    Some(f32::from(*load) / 255.0)
 }
 
 /// Windows counts in steps of 100 ns, starting in 1601.
@@ -365,12 +391,19 @@ mod tests {
 
     #[test]
     fn finds_what_a_router_announces() {
-        // Its name, "ab", then 802.11k, then a damaged element.
-        let elements = [0, 2, b'a', b'b', RADIO_MEASUREMENT, 1, 0x02, 9, 200, 1];
-        assert!(has_element(&elements, RADIO_MEASUREMENT));
-        assert!(has_element(&elements, 9));
-        assert!(!has_element(&elements, b'a'), "that is contents");
-        assert!(!has_element(&[], 0));
+        // Its name, "ab", then the load, then 802.11k, then a damaged element.
+        let announced = [
+            0, 2, b'a', b'b', 11, 5, 4, 0, 51, 0, 0, 70, 1, 0x02, 9, 200, 1,
+        ];
+        assert_eq!(element(&announced, 0), Some(&b"ab"[..]));
+        assert_eq!(element(&announced, RADIO_MEASUREMENT), Some(&[0x02][..]));
+        let load = element(&announced, CHANNEL_LOAD).and_then(busy);
+        assert_eq!(load, Some(0.2));
+        assert_eq!(element(&announced, b'a'), None, "that is contents");
+        assert_eq!(element(&announced, 9), None, "that is cut off");
+        assert_eq!(element(&[], 0), None);
+        assert_eq!(busy(&[4, 0]), None);
+        assert_eq!(busy(&[4, 0, 0, 0, 0]), None, "that is not measured");
     }
 
     #[test]
