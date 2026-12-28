@@ -625,6 +625,9 @@ pub unsafe fn row(dc: HDC, area: &RECT, row: &Row) {
             ..inside
         };
         let (width, height) = size(&graph);
+        if height < s(12) {
+            return; // long texts above can leave no room
+        }
         let room = row.room.max(1) as i32;
         let x = |place: i32| graph.left + width * place / room;
         for (place, bar) in (0..room).zip(&row.bars) {

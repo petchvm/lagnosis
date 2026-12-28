@@ -90,6 +90,11 @@ pub struct Recording {
     /// What it lets PCI Express do, which connects most of these cards.
     pub pci_express: Option<PowerSaving>,
     pub driver: Option<Driver>,
+    pub vpn: Vpn,
+    /// Which of `settings` weren't chosen in this app, in the same order.
+    pub foreign: [bool; 3],
+    /// Whether Windows thinks that the internet works.
+    pub online: Option<bool>,
     pub ended: Ended,
 }
 
@@ -113,6 +118,41 @@ impl Recording {
             .cut_short()
             .filter(|_| minutes(&self.pings) < ENOUGH)
     }
+
+    /// Whether we made this change to Windows.
+    fn is_ours(&self, tweak: Tweak) -> bool {
+        active(&self.settings, tweak) && !self.foreign[tweak as usize]
+    }
+
+    /// Some VPNs and proxies answer pings right on this PC, which says nothing
+    /// about the internet. No reply is that quick if it crosses the Wi-Fi.
+    fn drop_made_up_replies(&mut self) {
+        if self.vpn != Vpn::Through {
+            return;
+        }
+        for pings in &mut self.internet {
+            let replies = Replies::to(pings);
+            if !replies.ms.is_empty() && replies.within(0.9) <= 1.0 {
+                pings.iter_mut().for_each(|ping| ping.ms = None);
+                self.vpn = Vpn::Answers;
+            }
+        }
+        if self.internet.iter().flatten().any(|ping| ping.ms.is_some()) {
+            self.vpn = Vpn::Through; // one server is enough
+        }
+    }
+}
+
+/// What a VPN had to do with the pings to the internet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vpn {
+    #[default]
+    Off,
+    /// It was on, but they went out over the Wi-Fi directly.
+    Around,
+    Through,
+    /// They went through it, but it answered them itself.
+    Answers,
 }
 
 /// Why a check was over.
@@ -840,7 +880,8 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    pub fn of(seen: Recording) -> Self {
+    pub fn of(mut seen: Recording) -> Self {
+        seen.drop_made_up_replies();
         let all = Self::judge(&seen);
         let busy = busy_times(&seen);
         let lags = !matches!(
@@ -936,7 +977,7 @@ impl Verdict {
             change: None,
             compared: false,
             tried: Vec::new(),
-            without_tweaks: !any_active(&seen.settings),
+            without_tweaks: !Tweak::ALL.into_iter().any(|t| seen.is_ours(t)),
             minutes: minutes(&seen.pings),
             left_out: Vec::new(),
             seen: seen.clone(),
@@ -1138,6 +1179,11 @@ impl Verdict {
         self
     }
 
+    /// Whether the pings to the internet went through a VPN.
+    pub fn through_vpn(&self) -> bool {
+        matches!(self.seen.vpn, Vpn::Through | Vpn::Answers)
+    }
+
     /// Whether switching Windows' own scans off should help.
     pub fn fixable(&self) -> bool {
         self.cause == Cause::Windows
@@ -1147,6 +1193,9 @@ impl Verdict {
         let poor = |part: Option<Part>| part.is_some_and(|p| p.rating == Rating::Poor);
         match self.cause {
             Cause::NoLag => "Your connection is good",
+            Cause::NoInternet | Cause::NoReplies if self.is_blocked() => {
+                "Something blocks this check"
+            }
             Cause::NoInternet => "The internet doesn't answer",
             Cause::NoReplies => "Your router doesn't answer",
             Cause::Disconnected => "Your Wi-Fi disconnected",
@@ -1216,6 +1265,21 @@ impl Verdict {
         };
         match self.cause {
             Cause::NoLag => self.good_news(),
+            Cause::NoInternet if self.seen.vpn == Vpn::Answers => {
+                "Your Wi-Fi is fine, but your VPN answers the pings to the internet itself, so \
+                 this can't check what lies behind it."
+                    .into()
+            }
+            Cause::NoInternet if self.is_blocked() => {
+                "Your Wi-Fi is fine and the internet works, but its replies to the pings don't \
+                 get through."
+                    .into()
+            }
+            Cause::NoInternet if self.seen.online == Some(true) => {
+                "Your router answers, but nothing behind it does. Windows says the internet works, \
+                 so something may block the pings."
+                    .into()
+            }
             Cause::NoInternet => "Your router answers, but nothing behind it does.".into(),
             Cause::NoReplies => match self.internet {
                 Some(internet) => {
@@ -1228,6 +1292,11 @@ impl Verdict {
                         "{what}. Without the router's replies, this can't tell your Wi-Fi and \
                          your internet apart."
                     )
+                }
+                None if self.is_blocked() => {
+                    "The internet works, but not even the router's replies to the pings get \
+                     through."
+                        .into()
                 }
                 None => "Nothing answered, and neither did the internet behind it.".into(),
             },
@@ -1420,6 +1489,7 @@ impl Verdict {
              again.";
 
         let r = &self.seen;
+        let vpn = r.vpn != Vpn::Off;
         let hiding = active(&r.settings, Tweak::Autoconfig);
         // Autoconfig may be the only reason why the list is missing.
         let denied = r.nearby.is_none() && (!hiding || r.list_error == Some(ACCESS_DENIED));
@@ -1452,7 +1522,7 @@ impl Verdict {
                     };
                     steps.insert(0, first);
                 }
-                if any_active(&r.settings) {
+                if Tweak::ALL.into_iter().any(|t| r.is_ours(t)) {
                     steps.push(
                         "To see whether you still need your tweaks, turn them off in Settings and \
                          check again.",
@@ -1463,15 +1533,47 @@ impl Verdict {
                 }
                 steps
             }
-            Cause::NoInternet => vec![
-                "If websites don't open either, restart the router or ask your internet provider. \
-                 If they do, something blocks this check.",
-            ],
-            Cause::NoReplies if self.internet.is_some() => vec![
-                "Move closer to the router, then check again. If that helps, it is the Wi-Fi.",
-                RESTART,
-            ],
-            Cause::NoReplies => vec!["If you use a VPN, turn it off, then check again.", RESTART],
+            Cause::NoInternet => these(&[
+                (vpn, "Turn off your VPN, then check again."),
+                (
+                    !vpn && self.is_blocked(),
+                    "A firewall or the router may block pings. If a VPN is still on, turn it off, \
+                     then check again.",
+                ),
+                (
+                    !self.is_blocked(),
+                    "If websites don't open either, sign in if this Wi-Fi asks for it, restart the \
+                     router or ask your internet provider. If they do, something blocks this \
+                     check.",
+                ),
+            ]),
+            Cause::NoReplies if self.internet.is_some() => these(&[
+                (
+                    vpn,
+                    "Turn off your VPN, then check again. It may block the router's replies.",
+                ),
+                (
+                    true,
+                    "Move closer to the router, then check again. If that helps, it is the Wi-Fi.",
+                ),
+                (true, RESTART),
+            ]),
+            Cause::NoReplies => these(&[
+                (
+                    vpn && self.is_blocked(),
+                    "Turn off your VPN, then check again.",
+                ),
+                (
+                    !vpn && self.is_blocked(),
+                    "A firewall may block pings. If a VPN is still on, turn it off, then check \
+                     again.",
+                ),
+                (
+                    !self.is_blocked(),
+                    "If you use a VPN, turn it off, then check again.",
+                ),
+                (!self.is_blocked(), RESTART),
+            ]),
             Cause::Disconnected => vec![
                 "Check again once it is back.",
                 "Restart the router and install the newest Wi-Fi driver, then check again.",
@@ -1509,7 +1611,7 @@ impl Verdict {
                 steps
             }
             Cause::CardOrRouter => these(&[
-                (hiding, HIDING),
+                (r.is_ours(Tweak::Autoconfig), HIDING),
                 (denied, LOCATION_FOR_CARD),
                 (
                     true,
@@ -1549,8 +1651,11 @@ impl Verdict {
                         "If your games run fine, leave it at that. If not, check again while one \
                          lags.",
                     ),
-                    (hiding, HIDING),
-                    (!hiding && !self.without_tweaks, TWEAKS),
+                    (r.is_ours(Tweak::Autoconfig), HIDING),
+                    (
+                        !r.is_ours(Tweak::Autoconfig) && !self.without_tweaks,
+                        TWEAKS,
+                    ),
                     (denied && !slight, LOCATION_FOR_CHANNEL),
                     (
                         true,
@@ -1563,12 +1668,34 @@ impl Verdict {
                     ),
                 ])
             }
-            Cause::Internet => vec![
-                "Pause downloads, uploads and cloud backups on all your devices, then check again.",
-                RESTART,
-                "Press Copy result and send it to your internet provider.",
-            ],
+            Cause::Internet => these(&[
+                (
+                    self.through_vpn(),
+                    "Turn off your VPN, then check again. That shows whether it causes the lag.",
+                ),
+                (
+                    true,
+                    "Pause downloads, uploads and cloud backups on all your devices, then check \
+                     again.",
+                ),
+                (true, RESTART),
+                (
+                    true,
+                    "Press Copy result and send it to your internet provider.",
+                ),
+            ]),
         }
+    }
+
+    /// Whether the internet ignored every ping although it works. Windows may
+    /// take a while to notice that it doesn't, so it takes some traffic as well.
+    fn is_blocked(&self) -> bool {
+        if self.seen.vpn == Vpn::Answers && self.cause == Cause::NoInternet {
+            return true;
+        }
+        const SOME: u64 = 1_000_000; // the pings alone make up a tenth in a minute
+        let received = self.traffic().map_or(0, |[down, _]| down);
+        self.internet.is_none() && self.seen.online == Some(true) && received >= SOME
     }
 
     /// How much this PC received and sent during the check.
@@ -1665,6 +1792,15 @@ impl Verdict {
             pinged("Router", &Replies::to(&r.pings), LATE),
             server("1.1.1.1", &r.internet[0]),
             server("8.8.8.8", &r.internet[1]),
+            format!(
+                "VPN: {}",
+                match r.vpn {
+                    Vpn::Off => "not in use",
+                    Vpn::Around => "in use, but the pings to the internet went around it",
+                    Vpn::Through => "in use, also for the pings to the internet",
+                    Vpn::Answers => "in use, and it answers the pings to the internet itself",
+                }
+            ),
             format!("Scans through Windows: {}", self.scans_in_words()),
             format!(
                 "Nearby networks: {}",
@@ -1834,10 +1970,6 @@ fn in_minutes(minutes: f32) -> String {
 
 fn active(settings: &[Option<bool>; 3], tweak: Tweak) -> bool {
     settings[tweak as usize] == Some(tweak.active_value())
-}
-
-fn any_active(settings: &[Option<bool>; 3]) -> bool {
-    Tweak::ALL.into_iter().any(|tweak| active(settings, tweak))
 }
 
 /// The active tweaks by their names in Settings, and which ones are unknown.
@@ -3178,6 +3310,137 @@ mod tests {
         let v = Verdict::of(r);
         assert_eq!(v.cause, Cause::Disconnected);
         assert_eq!(v.next_step(), "Check again once it is back.");
+    }
+
+    #[test]
+    fn something_blocks_the_pings() {
+        // What 0.5.0 took for a dead connection.
+        let mut r = recording(&[]);
+        r.internet = to_internet(|_, _| None);
+        r.traffic = vec![(65.0, [5_900_000, 8_600_000])];
+        r.online = Some(true);
+        let v = Verdict::of(r.clone());
+        assert_eq!((v.cause, v.is_certain()), (Cause::NoInternet, true));
+        assert_eq!(v.headline(), "Something blocks this check");
+        assert!(v.why().contains("the internet works"));
+        assert!(v.next_step().starts_with("A firewall or the router"));
+        r.vpn = Vpn::Around;
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.steps(), ["Turn off your VPN, then check again."]);
+        assert!(v.report("").contains("went around it\n"));
+        r.vpn = Vpn::Through;
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.steps(), ["Turn off your VPN, then check again."]);
+        assert!(v.report("").contains("\nVPN: in use"));
+
+        // Windows may not have noticed yet that the internet is gone.
+        r.traffic = vec![(65.0, [200_000, 200_000])];
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.headline(), "The internet doesn't answer");
+        assert!(v.why().ends_with("so something may block the pings."));
+        assert_eq!(v.next_step(), "Turn off your VPN, then check again.");
+        r.traffic = vec![(65.0, [5_900_000, 8_600_000])];
+        (r.vpn, r.online) = (Vpn::Off, None);
+        let v = Verdict::of(r);
+        assert_eq!(v.headline(), "The internet doesn't answer");
+        assert!(v.next_step().starts_with("If websites don't open"));
+        assert!(v.report("").contains("\nVPN: not in use\n"));
+        assert!(v.why().ends_with("nothing behind it does."));
+
+        // Some VPNs also cut off the router.
+        let mut r = long(300.0, frozen(&[11.0, 47.0, 83.0, 126.0, 158.0, 201.0], 0.6));
+        for ping in &mut r.pings {
+            ping.ms = None;
+        }
+        r.vpn = Vpn::Through;
+        let v = Verdict::of(r);
+        assert_eq!(v.cause, Cause::NoReplies);
+        assert!(v.next_step().starts_with("Turn off your VPN"));
+    }
+
+    #[test]
+    fn a_vpn_that_answers_pings_itself() {
+        let bad = frozen(&[11.0, 47.0, 83.0, 126.0, 158.0, 201.0, 230.0], 1.2);
+        let mut r = long(300.0, bad);
+        for ping in r.internet.iter_mut().flatten() {
+            ping.ms = Some(0.6);
+        }
+        r.vpn = Vpn::Through;
+        let v = Verdict::of(r.clone());
+        assert!(v.wifi.unwrap().rating > Rating::Good, "{}", v.report(""));
+        assert_eq!(v.internet, None);
+
+        let mut r = long(300.0, |_| 0.0);
+        for ping in r.internet.iter_mut().flatten() {
+            ping.ms = Some(0.6);
+        }
+        r.vpn = Vpn::Through;
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.headline(), "Something blocks this check");
+        assert!(v.why().contains("answers the pings to the internet itself"));
+        assert_eq!(v.steps(), ["Turn off your VPN, then check again."]);
+
+        // The real thing takes longer than the way to the router.
+        r = long(300.0, |_| 0.0);
+        r.vpn = Vpn::Through;
+        assert_eq!(cause(&r), Cause::NoLag);
+    }
+
+    #[test]
+    fn not_even_the_router_gets_through() {
+        let mut r = long(65.0, |_| 0.0);
+        let all = r.internet.iter_mut().flatten().chain(&mut r.pings);
+        all.for_each(|ping| ping.ms = None);
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.headline(), "Your router doesn't answer");
+        r.traffic = vec![(65.0, [5_900_000, 8_600_000])];
+        r.online = Some(true);
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.headline(), "Something blocks this check");
+        assert_eq!(v.steps().len(), 1, "a restart wouldn't help");
+        r.vpn = Vpn::Through;
+        let v = Verdict::of(r.clone());
+        assert_eq!(v.steps(), ["Turn off your VPN, then check again."]);
+
+        // A dead router, while the VPN answers the pings to the internet.
+        r.online = Some(false);
+        for ping in r.internet.iter_mut().flatten() {
+            ping.ms = Some(0.5);
+        }
+        let first = Verdict::of(r.clone());
+        assert_eq!(first.headline(), "Your router doesn't answer");
+        assert!(first.next_step().contains("VPN"));
+        r.internet = to_internet(|_, _| None);
+        r.vpn = Vpn::Off;
+        let second = Verdict::of(r).after(&first);
+        assert!(second.next_step().starts_with("Restart the router"));
+    }
+
+    #[test]
+    fn only_our_own_tweaks_can_be_turned_off() {
+        let mut r = long(300.0, |_| 0.0);
+        r.settings = [Some(true), Some(true), Some(true)];
+        let about_tweaks = |r: &Recording| {
+            let steps = Verdict::of(r.clone()).steps();
+            steps.iter().any(|step| step.contains("your tweaks"))
+        };
+        assert!(about_tweaks(&r));
+        r.foreign = [false, false, true];
+        assert!(!about_tweaks(&r));
+    }
+
+    #[test]
+    fn lag_behind_a_vpn() {
+        let mut r = long(300.0, frozen(&[11.0, 47.0, 83.0, 126.0, 158.0, 201.0], 0.6));
+        r.pings = long(300.0, |_| 0.0).pings;
+        r.vpn = Vpn::Through;
+        let first = Verdict::of(r.clone());
+        assert_eq!(first.cause, Cause::Internet);
+        assert!(first.next_step().starts_with("Turn off your VPN"));
+        // Still there without it.
+        r.vpn = Vpn::Off;
+        let second = Verdict::of(r).after(&first);
+        assert!(second.next_step().starts_with("Pause downloads"));
     }
 
     #[test]

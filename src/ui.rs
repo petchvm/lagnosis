@@ -24,15 +24,18 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE,
+};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use lagnosis::engine::{Adapter, Choices, Engine, Error, Link, Report, Tweak};
-use lagnosis::lag::{merged, Bar, Cause, Page, Ping, Rating, Recording, Verdict, BARS};
+use lagnosis::lag::{merged, Bar, Cause, Page, Ping, Rating, Recording, Verdict, Vpn, BARS};
 use lagnosis::measure;
 use lagnosis::settings::{Settings, Store, Theme};
 use lagnosis::wlan::Client;
@@ -45,9 +48,13 @@ const TITLE: PCWSTR = w!("Lagnosis");
 const CLASS: PCWSTR = w!("Lagnosis.Main");
 const PAGE_CLASS: PCWSTR = w!("Lagnosis.Page");
 
+/// Less time than this between two clicks is no second decision.
+const TOO_SOON: Duration = Duration::from_millis(700);
+
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_WLAN: u32 = WM_APP + 2;
 const WM_SHOW_YOURSELF: u32 = WM_APP + 3;
+const WM_MAKE_WAY: u32 = WM_APP + 4;
 
 /// Catches anything the notifications miss, such as the Wi-Fi service
 /// restarting.
@@ -212,6 +219,8 @@ struct App {
     news: Option<News>,
     /// When the last one ended.
     ended: Option<Instant>,
+    /// The last control that had the keyboard focus.
+    focus: HWND,
 }
 
 struct News {
@@ -246,6 +255,7 @@ impl View {
 
 struct Check {
     adapter: Adapter,
+    since: Instant,
     progress: Receiver<Progress>,
     /// Only the pings so far.
     seen: Recording,
@@ -280,6 +290,7 @@ impl Check {
 }
 
 enum Progress {
+    Vpn(Vpn),
     Ping(usize, Ping),
     HasResult,
     Done(Result<Box<Recording>, Error>),
@@ -356,7 +367,9 @@ pub fn run() {
         let mutex = CreateMutexW(null(), 0, w!("Local\\Lagnosis"));
         let error = GetLastError();
         // Access denied: the running copy is elevated and this one is not.
-        if error == ERROR_ALREADY_EXISTS || (mutex.is_null() && error == ERROR_ACCESS_DENIED) {
+        let running =
+            error == ERROR_ALREADY_EXISTS || (mutex.is_null() && error == ERROR_ACCESS_DENIED);
+        if running && !(is_elevated() && take_over()) {
             let other = FindWindowW(CLASS, null());
             let mut process = 0;
             GetWindowThreadProcessId(other, &mut process);
@@ -377,12 +390,13 @@ pub fn run() {
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         with_app(App::start);
         // Without a tray icon a hidden window could never be reached.
-        if !minimized || with_app(|a| a.in_tray) != Some(true) {
+        if !minimized || running || with_app(|a| a.in_tray) != Some(true) {
             show(window);
         }
 
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            keep_focus(window);
             if IsDialogMessageW(window, &message) == 0 {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -390,6 +404,52 @@ pub fn run() {
         }
         APP.with(|slot| slot.borrow_mut().take());
     }
+}
+
+/// Moves the keyboard focus to a control if none has it, or one that is hidden
+/// or greyed out. Without one, neither Tab nor the shortcuts do anything.
+unsafe fn keep_focus(window: HWND) {
+    let usable = |control: HWND| {
+        // The tabs are the only control outside the pages.
+        let page = GetParent(control) == window
+            && GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_TABSTOP == 0;
+        IsChild(window, control) != 0 // not for one that is gone
+            && !page
+            && IsWindowVisible(control) != 0
+            && IsWindowEnabled(control) != 0
+    };
+    let shown = IsWindowVisible(window) != 0 && IsIconic(window) == 0;
+    if GetActiveWindow() != window || !shown {
+        return;
+    }
+    let focus = GetFocus();
+    if usable(focus) {
+        with_app(|a| a.focus = focus);
+        return;
+    }
+    // Where it was before someone switched to another window.
+    let found = with_app(|a| if usable(a.focus) { a.focus } else { a.tabs });
+    if let Some(control) = found {
+        SetFocus(control);
+    }
+}
+
+/// Asks the running copy to quit if it isn't elevated, because it can't do
+/// everything that this one can. Returns whether it did.
+unsafe fn take_over() -> bool {
+    let other = FindWindowW(CLASS, null());
+    let mut process = 0;
+    GetWindowThreadProcessId(other, &mut process);
+    let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+    if process.is_null() {
+        return false;
+    }
+    let mut agreed = 0;
+    let patience = SMTO_ABORTIFHUNG;
+    SendMessageTimeoutW(other, WM_MAKE_WAY, 0, 0, patience, 2000, &mut agreed);
+    let gone = agreed == 1 && WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    gone
 }
 
 unsafe fn register_class(name: PCWSTR, proc: WNDPROC) {
@@ -409,6 +469,7 @@ unsafe fn show(window: HWND) {
         }
     });
     ShowWindow(window, SW_SHOWNORMAL);
+    with_app(App::refit);
     SetForegroundWindow(window);
     with_app(App::forget_news);
 }
@@ -482,16 +543,25 @@ unsafe extern "system" fn main_proc(
             return 1;
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            with_app(|a| a.dress(false));
+            with_app(|a| {
+                a.dress(false);
+                a.refit();
+            });
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_ACTIVATE => {
+            if wparam as u32 & 0xffff == WA_INACTIVE {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             // The tray icon's menu activates the window even while it is hidden.
-            if wparam as u32 & 0xffff != WA_INACTIVE && IsWindowVisible(window) != 0 {
+            if IsWindowVisible(window) != 0 {
                 with_app(App::forget_news);
             }
-            // Windows puts the keyboard focus where it belongs.
-            return DefWindowProcW(window, message, wparam, lparam);
+            with_app(App::look_up_startup);
+            // Windows gives the keyboard focus to the window itself.
+            let result = DefWindowProcW(window, message, wparam, lparam);
+            keep_focus(window);
+            return result;
         }
         WM_TRAY => match lparam as u32 & 0xffff {
             NIN_SELECT | NIN_KEYSELECT => show(window),
@@ -507,6 +577,13 @@ unsafe extern "system" fn main_proc(
             _ => {}
         },
         WM_SHOW_YOURSELF => show(window),
+        WM_MAKE_WAY => {
+            let agreed = with_app(|a| !a.elevated) == Some(true);
+            if agreed {
+                PostMessageW(window, WM_COMMAND, ID_QUIT as WPARAM, 0); // answers first
+            }
+            return agreed.into();
+        }
         WM_CLOSE => {
             if with_app(|a| a.in_tray) == Some(true) {
                 ShowWindow(window, SW_HIDE);
@@ -518,6 +595,10 @@ unsafe extern "system" fn main_proc(
             if wparam != 0 {
                 with_app(App::shut_down);
             }
+        }
+        WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
+            with_app(App::refit);
+            return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_DPICHANGED => {
             let suggested = *(lparam as *const RECT);
@@ -539,7 +620,8 @@ unsafe extern "system" fn main_proc(
         }
         WM_DESTROY => PostQuitMessage(0),
         _ if message == taskbar_created() => {
-            // Explorer restarted and forgot every tray icon.
+            // Explorer restarted and forgot every tray icon. Windows also says
+            // so after a change of scaling, but then our icon is still there.
             with_app(|a| {
                 a.in_tray = false;
                 a.update_tray();
@@ -821,6 +903,7 @@ impl App {
             last: None,
             news: None,
             ended: None,
+            focus: null_mut(),
         }
     }
 
@@ -831,8 +914,14 @@ impl App {
             let x = (work.left + work.right - w) / 2;
             let y = (work.top + work.bottom - h) / 2;
             SetWindowPos(self.window, null_mut(), x, y, w, h, SWP_NOZORDER);
-            // Shortcuts and focus only show once someone uses the keyboard.
-            SendMessageW(self.window, WM_CHANGEUISTATE, UIS_INITIALIZE as WPARAM, 0);
+            // Shortcuts and focus only show once someone presses Alt or Tab,
+            // unless Windows is set to always show them.
+            let mut always = 0;
+            SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, (&raw mut always).cast(), 0);
+            if always == 0 {
+                let hide = UIS_SET | (UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16;
+                SendMessageW(self.window, WM_CHANGEUISTATE, hide as WPARAM, 0);
+            }
         }
         self.dress(true);
         self.lay_out();
@@ -871,6 +960,29 @@ impl App {
                 look.scale(CLIENT.1) + frame_h,
             );
             (work, size)
+        }
+    }
+
+    /// Fits the window again if its monitor or the size of Windows' texts is
+    /// another one now.
+    fn refit(&mut self) {
+        // SAFETY: valid window owned by this thread, and valid out-pointers.
+        unsafe {
+            if IsIconic(self.window) != 0 {
+                return;
+            }
+            let gone = MonitorFromWindow(self.window, MONITOR_DEFAULTTONULL).is_null();
+            let (work, (w, h)) = self.fit(MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST));
+            let mut now: RECT = std::mem::zeroed();
+            GetWindowRect(self.window, &mut now);
+            if !gone && (now.right - now.left, now.bottom - now.top) == (w, h) {
+                return;
+            }
+            let x = now.left.min(work.right - w).max(work.left);
+            let y = now.top.min(work.bottom - h).max(work.top);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(self.window, null_mut(), x, y, w, h, flags);
+            self.lay_out();
         }
     }
 
@@ -958,8 +1070,10 @@ impl App {
         self.lay_out_check();
         self.lay_out_about();
         self.update_tray();
+        // Windows may have moved parts of the old picture along.
+        let everything = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
         // SAFETY: valid window owned by this thread.
-        unsafe { InvalidateRect(self.window, null(), 1) };
+        unsafe { RedrawWindow(self.window, null(), null_mut(), everything) };
         old.delete_fonts();
         drop(old_icons);
     }
@@ -1038,6 +1152,9 @@ impl App {
             let buttons = bottom - s(BUTTON);
             let room = buttons - y - s(10 + 8 + 16 + 14);
             let row = (room / 2).min(s(paint::ROW + 84));
+            for control in [c.rows[0], c.rows[1], c.legend] {
+                show(control, row >= s(36)); // or they would cover the buttons
+            }
             for control in c.rows {
                 place(control, left, y, width, row);
                 y += row + s(10);
@@ -1133,7 +1250,7 @@ impl App {
                 let client = Client::open()?;
                 client.notify(self.window as isize, WM_WLAN)?;
                 if self.autoconfig_left_off {
-                    self.engine.adopt_autoconfig(&client)?;
+                    self.engine.adopt_autoconfig();
                 }
                 client
             }
@@ -1188,6 +1305,15 @@ impl App {
     }
 
     // --- Settings ---
+
+    /// Someone may have changed this in Task Manager.
+    fn look_up_startup(&mut self) {
+        let starts = self.store.starts_with_windows(&self.exe);
+        if starts != self.starts_with_windows {
+            self.starts_with_windows = starts;
+            self.fill_in_settings();
+        }
+    }
 
     fn fill_in_settings(&self) {
         let c = &self.controls;
@@ -1305,6 +1431,9 @@ impl App {
         if self.check.is_some() {
             self.follow_check(); // it may have come to an end just now
             let Some(check) = &self.check else { return };
+            if check.since.elapsed() < TOO_SOON {
+                return; // the second half of a double click that started it
+            }
             if check.has_result {
                 // It follows within a second, with the last replies.
                 check.stopped.store(true, Relaxed);
@@ -1337,11 +1466,15 @@ impl App {
                 }
                 send.send(Progress::HasResult).is_err() || certain
             };
-            let result = measure::run(id, on_ping, enough);
+            let on_start = |vpn| {
+                let _ = send.send(Progress::Vpn(vpn));
+            };
+            let result = measure::run(id, on_start, on_ping, enough);
             let _ = send.send(Progress::Done(result.map(Box::new)));
         });
         self.check = Some(Check {
             adapter,
+            since: Instant::now(),
             progress: receive,
             seen: Recording::default(),
             has_result: false,
@@ -1365,7 +1498,6 @@ impl App {
     /// Then a click was still meant for the button to stop it, which was in the
     /// place of the one that is there now.
     fn has_just_ended(&self) -> bool {
-        const TOO_SOON: Duration = Duration::from_millis(700);
         self.ended.is_some_and(|at| at.elapsed() < TOO_SOON)
     }
 
@@ -1377,6 +1509,7 @@ impl App {
             match progress {
                 Progress::Ping(0, ping) => check.seen.pings.push(ping),
                 Progress::Ping(server, ping) => check.seen.internet[server - 1].push(ping),
+                Progress::Vpn(vpn) => check.seen.vpn = vpn,
                 Progress::HasResult => check.has_result = true,
                 Progress::Done(r) => result = Some(r),
             }
@@ -1387,9 +1520,11 @@ impl App {
         let adapter = check.adapter.clone();
         self.end_check();
         let story = match result {
-            Ok(recording) => match recording.cut_short() {
+            Ok(mut recording) => match recording.cut_short() {
                 Some(reason) => format!("The check was cut short\n{reason} Please check again."),
                 None => {
+                    let choices = self.settings.choices;
+                    recording.foreign = Tweak::ALL.map(|tweak| !choices.wants(tweak));
                     let mut verdict = Verdict::of(*recording);
                     if let Some((before, last)) = &self.last {
                         if before.id == adapter.id {
@@ -1648,7 +1783,12 @@ impl App {
         }
         let how = if self.in_tray { NIM_MODIFY } else { NIM_ADD };
         // SAFETY: `data` is fully initialised and only read.
-        let done = unsafe { Shell_NotifyIconW(how, &data) } != 0;
+        let mut done = unsafe { Shell_NotifyIconW(how, &data) } != 0;
+        if !done && !self.in_tray {
+            // The taskbar may still have it, see `TaskbarCreated`.
+            // SAFETY: as above.
+            done = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
+        }
         if let Some(news) = news {
             news.told = done; // or the next update tries again
         }
@@ -1726,6 +1866,7 @@ impl Graphs {
         Graphs {
             seconds: 1,
             rows: rows(
+                so_far.through_vpn(),
                 parts.map(|part| (None, part.map_or(String::new(), |p| p.so_far()))),
                 bars.map(|bars| bars.into_iter().skip(first).collect()),
                 BARS,
@@ -1743,7 +1884,7 @@ impl Graphs {
         });
         Graphs {
             seconds,
-            rows: rows(about, bars, room),
+            rows: rows(verdict.through_vpn(), about, bars, room),
         }
     }
 
@@ -1757,17 +1898,24 @@ impl Graphs {
     }
 }
 
-fn rows(about: [(Option<Rating>, String); 2], bars: [Vec<Bar>; 2], room: usize) -> [Row; 2] {
+fn rows(
+    vpn: bool,
+    about: [(Option<Rating>, String); 2],
+    bars: [Vec<Bar>; 2],
+    room: usize,
+) -> [Row; 2] {
     let ([wifi, internet], [on_wifi, beyond]) = (about, bars);
-    [("Wi-Fi", wifi, on_wifi), ("Internet", internet, beyond)].map(
-        |(name, (rating, numbers), bars)| Row {
+    // Next to these numbers there is no room for a longer name.
+    let behind = if vpn { "VPN" } else { "Internet" };
+    [("Wi-Fi", wifi, on_wifi), (behind, internet, beyond)].map(|(name, (rating, numbers), bars)| {
+        Row {
             name,
             rating,
             numbers,
             bars,
             room,
-        },
-    )
+        }
+    })
 }
 
 /// Leaves unchanged text alone, which avoids flicker.

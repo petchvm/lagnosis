@@ -114,6 +114,8 @@ pub struct Report {
 pub struct Engine {
     elevated: bool,
     held: HashSet<(AdapterId, Tweak)>,
+    /// Whether to look for adapters whose autoconfig was left off.
+    repairing: bool,
 }
 
 impl Engine {
@@ -122,13 +124,23 @@ impl Engine {
         Engine {
             elevated,
             held: HashSet::new(),
+            repairing: false,
         }
     }
 
     /// Brings every adapter in line with `choices` and reports the result.
     pub fn apply(&mut self, radio: &impl Radio, choices: &Choices) -> Result<Vec<Report>, Error> {
         let mut reports = Vec::new();
-        for adapter in radio.adapters()? {
+        let adapters = radio.adapters()?;
+        if self.repairing && !adapters.is_empty() {
+            for adapter in &adapters {
+                if radio.get(adapter.id, Tweak::Autoconfig) == Ok(false) {
+                    self.held.insert((adapter.id, Tweak::Autoconfig));
+                }
+            }
+            self.repairing = false;
+        }
+        for adapter in adapters {
             let mut refused = None;
             let values = Tweak::ALL.map(|tweak| {
                 if let Err(e) = self.apply_one(radio, choices, &adapter, tweak) {
@@ -196,22 +208,16 @@ impl Engine {
         self.held.retain(|&(_, tweak)| tweak == Tweak::Autoconfig);
     }
 
-    /// Whether autoconfig is currently off because of us.
+    /// Whether autoconfig is currently off because of us, or may still be.
     pub fn holds_autoconfig(&self) -> bool {
-        self.held.iter().any(|&(_, t)| t == Tweak::Autoconfig)
+        self.repairing || self.held.iter().any(|&(_, t)| t == Tweak::Autoconfig)
     }
 
     /// Takes responsibility for autoconfig left off by a run that never got to
-    /// clean up (crash, power loss), so that `apply` can switch it back on.
-    pub fn adopt_autoconfig(&mut self, radio: &impl Radio) -> Result<(), Error> {
-        if self.elevated {
-            for adapter in radio.adapters()? {
-                if radio.get(adapter.id, Tweak::Autoconfig) == Ok(false) {
-                    self.held.insert((adapter.id, Tweak::Autoconfig));
-                }
-            }
-        }
-        Ok(())
+    /// clean up (crash, power loss), so that `apply` can switch it back on, as
+    /// soon as there is an adapter.
+    pub fn adopt_autoconfig(&mut self) {
+        self.repairing = self.elevated;
     }
 }
 
@@ -396,9 +402,14 @@ mod tests {
         let radio = Fake::new();
         Engine::new(true).apply(&radio, &EVERYTHING).unwrap(); // never released
         let mut next = Engine::new(true);
-        next.adopt_autoconfig(&radio).unwrap();
+        next.adopt_autoconfig();
+        radio.present.set(false); // such as a USB adapter
+        next.apply(&radio, &Choices::default()).unwrap();
+        assert!(next.holds_autoconfig(), "forgot what to repair");
+        radio.present.set(true);
         next.apply(&radio, &Choices::default()).unwrap();
         assert!(radio.value(Tweak::Autoconfig));
+        assert!(!next.holds_autoconfig());
     }
 
     #[test]

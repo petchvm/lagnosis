@@ -5,12 +5,14 @@ use std::path::Path;
 use windows_sys::Win32::System::Registry::*;
 
 use crate::engine::{Choices, Error};
-use crate::registry::{read_number, read_string, wide, write};
-use crate::wlan::check;
+use crate::registry::{delete, read_first_byte, read_number, read_string, wide, write};
 
 const APP_KEY: &str = r"Software\Lagnosis";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Lagnosis";
+/// Where Windows keeps what the user turned off among the start-up apps.
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const COLOURS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub fn windows_is_dark() -> bool {
 pub struct Store {
     app_key: String,
     run_key: String,
+    approved_key: String,
 }
 
 impl Default for Store {
@@ -56,6 +59,7 @@ impl Default for Store {
         Store {
             app_key: APP_KEY.into(),
             run_key: RUN_KEY.into(),
+            approved_key: APPROVED_KEY.into(),
         }
     }
 }
@@ -100,12 +104,26 @@ impl Store {
 
     /// Whether Windows starts this very copy of the program at sign-in.
     pub fn starts_with_windows(&self, exe: &Path) -> bool {
+        self.is_registered(exe) && !self.turned_off_in_windows()
+    }
+
+    fn is_registered(&self, exe: &Path) -> bool {
         read_string(HKEY_CURRENT_USER, &self.run_key, RUN_VALUE)
             .is_some_and(|v| v.eq_ignore_ascii_case(&command(exe)))
     }
 
+    /// Whether someone turned our start-up entry off in Task Manager or in the
+    /// settings of Windows. An odd first byte stands for that.
+    fn turned_off_in_windows(&self) -> bool {
+        read_first_byte(HKEY_CURRENT_USER, &self.approved_key, RUN_VALUE)
+            .is_some_and(|b| b % 2 == 1)
+    }
+
     pub fn set_starts_with_windows(&self, exe: &Path, on: bool) -> Result<(), Error> {
         if on {
+            if self.turned_off_in_windows() {
+                delete(HKEY_CURRENT_USER, &self.approved_key, RUN_VALUE)?;
+            }
             let value = wide(&command(exe));
             write(
                 HKEY_CURRENT_USER,
@@ -115,16 +133,8 @@ impl Store {
                 value.as_ptr().cast(),
                 value.len() * 2,
             )
-        } else if self.starts_with_windows(exe) {
-            // SAFETY: both strings are NUL-terminated and outlive the call.
-            let code = unsafe {
-                RegDeleteKeyValueW(
-                    HKEY_CURRENT_USER,
-                    wide(&self.run_key).as_ptr(),
-                    wide(RUN_VALUE).as_ptr(),
-                )
-            };
-            check("RegDeleteKeyValueW", code)
+        } else if self.is_registered(exe) {
+            delete(HKEY_CURRENT_USER, &self.run_key, RUN_VALUE)
         } else {
             Ok(())
         }
@@ -167,6 +177,7 @@ mod tests {
             Scratch(Store {
                 app_key: format!(r"{root}\app"),
                 run_key: format!(r"{root}\run"),
+                approved_key: format!(r"{root}\approved"),
             })
         }
     }
@@ -222,6 +233,17 @@ mod tests {
             store.starts_with_windows(mine),
             "removed someone else's entry"
         );
+        let mark = |state: u8| {
+            let (root, value) = (HKEY_CURRENT_USER, [state, 0, 0, 0]);
+            let key = &store.approved_key;
+            write(root, key, RUN_VALUE, REG_BINARY, value.as_ptr(), 4).unwrap();
+        };
+        mark(2);
+        assert!(store.starts_with_windows(mine));
+        mark(3);
+        assert!(!store.starts_with_windows(mine), "off in Task Manager");
+        store.set_starts_with_windows(mine, true).unwrap();
+        assert!(store.starts_with_windows(mine));
         store.set_starts_with_windows(mine, false).unwrap();
         assert!(!store.starts_with_windows(mine));
     }

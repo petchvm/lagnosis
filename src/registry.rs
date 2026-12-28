@@ -24,6 +24,25 @@ pub fn read_number(root: HKEY, key: &str, name: &str) -> Option<u32> {
     (code == 0).then_some(value)
 }
 
+/// The first byte of a binary value of up to 64 bytes.
+pub fn read_first_byte(root: HKEY, key: &str, name: &str) -> Option<u8> {
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len() as u32;
+    // SAFETY: `size` is the buffer's real size.
+    let code = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    (code == 0 && size > 0).then_some(buffer[0])
+}
+
 pub fn read_string(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut buffer = [0u16; 1024];
     let mut size = size_of_val(&buffer) as u32;
@@ -100,6 +119,12 @@ pub fn write(
         )
     };
     check("RegSetKeyValueW", code)
+}
+
+pub fn delete(root: HKEY, key: &str, name: &str) -> Result<(), Error> {
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let code = unsafe { RegDeleteKeyValueW(root, wide(key).as_ptr(), wide(name).as_ptr()) };
+    check("RegDeleteKeyValueW", code)
 }
 
 pub fn wide(s: &str) -> Vec<u16> {

@@ -6,7 +6,7 @@
 
 Finds out why your Wi-Fi lags, and tells you what to try next.
 
-<a href="https://github.com/petchvm/lagnosis/releases"><img src="docs/download.png" alt="Download for Windows" height="56"></a><br>
+<a href="https://github.com/petchvm/lagnosis/releases/latest/download/Lagnosis.exe"><img src="docs/download.png" alt="Download for Windows" height="56"></a><br>
 <sub>64-bit Windows 10 or 11, under 1 MB, no installer</sub>
 
 <img src="docs/start.png" alt="Before a check, with a single button. In light mode." width="30%">&nbsp;&nbsp;
@@ -20,9 +20,10 @@ cause. That can be Windows, another program, the router, the Wi-Fi card or the i
 connection itself.
 
 > [!NOTE]
-> This is a beta and has only been tested on Windows 11 so far. The file is not signed,
-> so Windows will probably warn you about it ("More info", then "Run anyway"). Smart App
-> Control may block it altogether, and turning that off just for this is not worth it.
+> The file is not signed, so Windows will probably warn you about it ("More info", then
+> "Run anyway"). Smart App Control may block it altogether, and turning that off just
+> for this is not worth it. Lagnosis has been tested on Windows 11. It should run on
+> Windows 10 too, but nobody has confirmed that yet.
 
 ## Usage
 
@@ -52,9 +53,9 @@ the one before and only called better or worse if the difference is larger than 
 usual ups and downs. If nothing has changed, you get something else to try.
 
 If a result looks wrong, open an [issue](../../issues) and include the text from "Copy
-result". It contains the measurements with the time and length of every freeze, and the
-name, driver and a few settings of your Wi-Fi card, but not your network name or IP
-address.
+result". It contains the measurements with the time and length of every freeze, the
+name, driver and a few settings of your Wi-Fi card, and whether a VPN was in use. Your
+network name and IP address are not in it.
 
 ## Settings
 
@@ -63,8 +64,9 @@ Lagnosis is running, so quitting restores the Windows defaults.
 
 - "Stop background scans" is the one "Fix it" turns on.
 - "Streaming mode" is worth adding if some lag remains.
-- "Stop autoconfig" needs administrator rights and stops Windows from listing networks
-  at all. Best left off.
+- "Stop autoconfig" stops Windows from listing networks at all and needs administrator
+  rights. To get them, right-click the file and pick "Run as administrator". Best left
+  off.
 
 Closing the window only hides it next to the clock. To quit, right-click the icon there
 or use the button on the About page. With "Start with Windows", the tweaks are back
@@ -100,6 +102,10 @@ Pings to the internet have to cross the Wi-Fi first. What is slow at both ends i
 Wi-Fi, and what is slow only beyond the router is the internet. The reverse does not
 count as lag, because some routers answer pings last while everything else keeps
 working.
+
+With a VPN on, the pings to the internet go through it, just like a game's packets. If
+the lag starts behind the router, the first step is to check again without the VPN. If
+the VPN or a firewall seems to block the pings, the result says so.
 
 Windows treats the list of nearby networks as location data and may ask for your
 permission. The check also works without it, but then it cannot tell the router and

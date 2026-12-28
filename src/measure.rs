@@ -5,25 +5,28 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows_sys::core::GUID;
+use windows_sys::core::{s, w, GUID};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
-use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, SOCKADDR_IN, SOCKADDR_INET, SOCKET_ADDRESS,
+    NetworkConnectivityLevelHintInternetAccess, AF_INET, NL_NETWORK_CONNECTIVITY_HINT, SOCKADDR_IN,
+    SOCKADDR_INET, SOCKET_ADDRESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMSUSPEND};
 
 use crate::driver::Driver;
 use crate::engine::{AdapterId, Error, Radio, Tweak};
-use crate::lag::{Ended, Ping, PowerSaving, Recording};
+use crate::lag::{Ended, Ping, PowerSaving, Recording, Vpn};
 use crate::wlan::{check, Client, Event, EventLog};
 
 /// Nothing can be said before this. Windows scans once a minute, so this is
@@ -41,7 +44,7 @@ const PING_INTERNET_EVERY: Duration = Duration::from_millis(200);
 const INTERNET: [[u8; 4]; 2] = [[1, 1, 1, 1], [8, 8, 8, 8]];
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// With this much time between two looks, the PC slept or Windows stopped this
-/// program, as it does once the lid is closed.
+/// program, even if nobody announced it.
 const ASLEEP: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -58,7 +61,7 @@ const PCI_EXPRESS: [GUID; 2] = [
 ];
 
 /// Pings the router and the internet, and looks around meanwhile. Takes
-/// `LONGEST` at most. Ends sooner once `enough` says so, which is asked after
+/// `LONGEST` at most. `on_start` hears how a VPN is involved. Ends sooner once `enough` says so, which is asked after
 /// `SHORTEST` and then every now and then, or once `on_ping` returns false.
 /// That gets every ping as it comes in, and what was pinged: 0 is the router, 1
 /// and 2 are servers on the internet.
@@ -67,16 +70,29 @@ const PCI_EXPRESS: [GUID; 2] = [
 /// then has only what came before that, however little it is.
 pub fn run(
     id: AdapterId,
+    on_start: impl FnOnce(Vpn),
     mut on_ping: impl FnMut(usize, Ping) -> bool,
     mut enough: impl FnMut(&Recording) -> bool,
 ) -> Result<Recording, Error> {
     let _awake = Awake::keep();
+    let naps = Naps::watch();
     let adapter = luid(id)?;
-    let router = Route::through(adapter)?;
-    let [cloudflare, google] = INTERNET.map(|address| Route {
-        to: u32::from_ne_bytes(address),
-        ..router
-    });
+    let (router, by_cable) = Route::through(adapter)?;
+    // A game's packets go through the VPN, and some VPNs block whatever goes
+    // around them. If there is a cable as well, the VPN may not use the Wi-Fi.
+    let ways = INTERNET.map(|address| way_to(address).filter(|(way, _)| is_vpn(*way)));
+    let vpn = match ways.iter().any(Option::is_some) {
+        true if by_cable => Vpn::Around,
+        true => Vpn::Through,
+        false => Vpn::Off,
+    };
+    let ways = ways.map(|way| way.filter(|_| vpn == Vpn::Through));
+    on_start(vpn);
+    let to = |i: usize| Route {
+        from: ways[i].map_or(router.from, |(_, from)| from),
+        to: u32::from_ne_bytes(INTERNET[i]),
+    };
+    let [cloudflare, google] = [to(0), to(1)];
     let targets = [
         (router, PING_EVERY),
         (cloudflare, PING_INTERNET_EVERY),
@@ -90,9 +106,13 @@ pub fn run(
         settings: settings(),
         mhz: client.frequency(id).ok(),
         driver: Driver::of(id),
+        vpn,
         ..Recording::default()
     };
-    let in_use = is_in_use(id);
+    // A VPN that connects anew may give the PC another address.
+    let through = vpn == Vpn::Through;
+    let way = || way_to(INTERNET[0]).map(|(way, from)| (number(way), through.then_some(from)));
+    let first_way = way().filter(|(way, _)| through || *way == number(adapter));
     let before = counters(adapter);
     let (start, clock) = (Instant::now(), SystemTime::now());
 
@@ -105,11 +125,11 @@ pub fn run(
         let (signal, networks) = (client.signal(id), client.nearby(id));
         let (events, after) = (log.events(id), counters(adapter));
         let settings = settings();
-        let other_way = in_use && uses(id) == Some(false);
+        let other_way = first_way.is_some() && way().is_some_and(|way| Some(way) != first_way);
 
         // The result depends on these, so they have to stay the same. Sleep and
         // other connections come first: they make Windows drop the Wi-Fi.
-        if now - looked > ASLEEP.as_secs_f32() {
+        if naps.any() || now - looked > ASLEEP.as_secs_f32() {
             return Some(Ended::Asleep);
         }
         if other_way {
@@ -124,7 +144,9 @@ pub fn run(
             return Some(Ended::Tweaked);
         }
 
-        signals.extend(signal);
+        // Some drivers say 0 dBm when they don't know.
+        signals.extend(signal.ok().filter(|dbm| *dbm < 0));
+        seen.online = is_online();
         seen.signal = signals
             .iter()
             .sum::<i32>()
@@ -167,6 +189,8 @@ pub fn run(
             seen.traffic.push((now, bytes));
             let speeds = [after.ReceiveLinkSpeed, after.TransmitLinkSpeed];
             seen.link_speed = Some(speeds).filter(|s| !s.contains(&u64::MAX)); // stands for unknown
+            let fastest = seen.link_speed.map_or(0, |[down, up]| down.max(up));
+            seen.mhz = seen.mhz.filter(|mhz| fits(*mhz, fastest));
         }
         seen.power_saving = stronger(seen.power_saving, power_saving(WIRELESS));
         seen.pci_express = stronger(seen.pci_express, power_saving(PCI_EXPRESS));
@@ -287,6 +311,63 @@ fn has_moved(before: ([u8; 6], u32), now: ([u8; 6], u32)) -> bool {
     before.0 != now.0 || before.1.abs_diff(now.1) > 30
 }
 
+/// How often the PC went to sleep since this program started.
+static NAPS: AtomicU32 = AtomicU32::new(0);
+
+/// Notices when the PC goes to sleep, as it does once the lid is closed. Even
+/// after a short nap, the Wi-Fi may have to connect again, which is no lag.
+struct Naps {
+    before: u32,
+    /// Null if Windows won't tell. Then only a long pause gives it away.
+    registration: *mut c_void,
+}
+
+impl Naps {
+    fn watch() -> Self {
+        let mut naps = Naps {
+            before: NAPS.load(Relaxed),
+            registration: null_mut(),
+        };
+        let mut hear = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(count_naps),
+            Context: null_mut(),
+        };
+        // SAFETY: Windows copies the parameters, and the function always exists.
+        let error = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                (&raw mut hear).cast(),
+                &mut naps.registration,
+            )
+        };
+        if error != ERROR_SUCCESS {
+            naps.registration = null_mut();
+        }
+        naps
+    }
+
+    fn any(&self) -> bool {
+        NAPS.load(Relaxed) != self.before
+    }
+}
+
+impl Drop for Naps {
+    fn drop(&mut self) {
+        if !self.registration.is_null() {
+            // SAFETY: registered in `watch`, and taken back only here.
+            unsafe { PowerUnregisterSuspendResumeNotification(self.registration as HPOWERNOTIFY) };
+        }
+    }
+}
+
+/// Windows calls this on a thread of its own right before the PC falls asleep.
+unsafe extern "system" fn count_naps(_: *const c_void, event: u32, _: *const c_void) -> u32 {
+    if event == PBT_APMSUSPEND {
+        NAPS.fetch_add(1, Relaxed);
+    }
+    ERROR_SUCCESS
+}
+
 /// Someone may plug in the PC or pull the plug during a check. What saved more
 /// power is what could cause lag.
 fn stronger(one: Option<PowerSaving>, other: Option<PowerSaving>) -> Option<PowerSaving> {
@@ -295,22 +376,68 @@ fn stronger(one: Option<PowerSaving>, other: Option<PowerSaving>) -> Option<Powe
 
 /// Whether Windows reaches the internet through this adapter.
 pub fn is_in_use(id: AdapterId) -> bool {
-    uses(id) == Some(true)
+    let is_it = |way| luid(id).is_ok_and(|it| number(it) == number(way));
+    way_to(INTERNET[0]).is_some_and(|(way, _)| is_it(way))
 }
 
-/// The same, or `None` if Windows doesn't reach the internet at all.
-fn uses(id: AdapterId) -> Option<bool> {
-    // SAFETY: all-zero is a valid value for all three, and an IPv4 address is
-    // filled in as such.
+fn number(adapter: NET_LUID_LH) -> u64 {
+    // SAFETY: a number and its parts, so either way of reading it is fine.
+    unsafe { adapter.Value }
+}
+
+/// The adapter through which Windows reaches an address, and the PC's own
+/// address there. `None` if it can't reach it.
+fn way_to(address: [u8; 4]) -> Option<(NET_LUID_LH, u32)> {
+    // SAFETY: all-zero is a valid value for all three, and IPv4 addresses are
+    // filled in and read as such.
     unsafe {
         let mut to: SOCKADDR_INET = std::mem::zeroed();
         to.Ipv4.sin_family = AF_INET;
-        to.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(INTERNET[0]);
+        to.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(address);
         let mut route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
         let mut from: SOCKADDR_INET = std::mem::zeroed();
         let code = GetBestRoute2(null(), 0, null(), &to, 0, &mut route, &mut from);
-        let through = |a: NET_LUID_LH| a.Value == route.InterfaceLuid.Value;
-        (code == NO_ERROR).then(|| luid(id).is_ok_and(through))
+        (code == NO_ERROR).then_some((route.InterfaceLuid, from.Ipv4.sin_addr.S_un.S_addr))
+    }
+}
+
+/// Whether that adapter belongs to a VPN: it only exists in software.
+fn is_vpn(adapter: NET_LUID_LH) -> bool {
+    counters(adapter).is_some_and(|row| {
+        let length = row.Description.iter().position(|c| *c == 0).unwrap_or(0);
+        let name = String::from_utf16_lossy(&row.Description[..length]);
+        // The first flag is HardwareInterface.
+        let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+        looks_like_vpn(hardware, &name)
+    })
+}
+
+/// Whether a card can be that fast at this frequency. The number of a channel
+/// alone can mean 2.4 as well as 6 GHz, see `Client::frequency`.
+fn fits(mhz: u32, bits_per_second: u64) -> bool {
+    mhz > 3000 || bits_per_second <= 700_000_000
+}
+
+/// The adapters of Hyper-V and of a network bridge are software too, but lead
+/// straight to the network.
+fn looks_like_vpn(hardware: bool, name: &str) -> bool {
+    let direct = ["Hyper-V", "Microsoft Network Adapter Multiplexor"];
+    !hardware && !direct.iter().any(|start| name.starts_with(start))
+}
+
+/// Whether Windows thinks that the internet works. Windows 10 can't be asked
+/// before version 2004.
+fn is_online() -> Option<bool> {
+    type Ask = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> WIN32_ERROR;
+    // SAFETY: the function has this signature wherever it exists, and all-zero
+    // is a valid value for what it fills in.
+    unsafe {
+        let library = GetModuleHandleW(w!("iphlpapi.dll"));
+        let ask = GetProcAddress(library, s!("GetNetworkConnectivityHint"))?;
+        let ask = std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(ask);
+        let mut hint: NL_NETWORK_CONNECTIVITY_HINT = std::mem::zeroed();
+        let known = ask(&mut hint) == NO_ERROR;
+        known.then_some(hint.ConnectivityLevel == NetworkConnectivityLevelHintInternetAccess)
     }
 }
 
@@ -374,7 +501,8 @@ struct Route {
 }
 
 impl Route {
-    fn through(luid: NET_LUID_LH) -> Result<Self, Error> {
+    /// From this adapter to its router, and whether a cable leads to one too.
+    fn through(luid: NET_LUID_LH) -> Result<(Self, bool), Error> {
         let flags = GAA_FLAG_INCLUDE_GATEWAYS
             | GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
@@ -401,23 +529,29 @@ impl Route {
                 let address = a.lpSockaddr.cast::<SOCKADDR_IN>();
                 (*address).sin_addr.S_un.S_addr
             };
+            let (mut route, mut by_cable) = (None, false);
             let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
             while let Some(adapter) = next.as_ref() {
+                next = adapter.Next;
                 let from = adapter.FirstUnicastAddress.as_ref();
                 let to = adapter.FirstGatewayAddress.as_ref();
-                if let (true, Some(from), Some(to)) = (adapter.Luid.Value == luid.Value, from, to) {
-                    return Ok(Route {
+                let (Some(from), Some(to)) = (from, to) else {
+                    continue;
+                };
+                if adapter.Luid.Value == luid.Value {
+                    route = Some(Route {
                         from: address(&from.Address),
                         to: address(&to.Address),
                     });
+                } else if adapter.OperStatus == IfOperStatusUp {
+                    by_cable |= !is_vpn(adapter.Luid);
                 }
-                next = adapter.Next;
             }
+            route.map(|route| (route, by_cable)).ok_or(Error {
+                call: "Finding the router's address",
+                code: ERROR_NOT_FOUND,
+            })
         }
-        Err(Error {
-            call: "Finding the router's address",
-            code: ERROR_NOT_FOUND,
-        })
     }
 }
 
@@ -572,6 +706,7 @@ impl Drop for Pinger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC;
 
     #[test]
     fn notices_another_access_point() {
@@ -580,6 +715,37 @@ mod tests {
         assert!(!has_moved((one, 2437), (one, 2442)), "heard next to it");
         assert!(has_moved((one, 5200), (other, 5200)));
         assert!(has_moved((one, 5200), (one, 5500)));
+    }
+
+    #[test]
+    fn tells_a_vpn_from_other_adapters() {
+        assert!(looks_like_vpn(false, "Cloudflare WARP Interface Tunnel"));
+        assert!(looks_like_vpn(false, "TAP-Windows Adapter V9"));
+        assert!(!looks_like_vpn(true, "Intel(R) Ethernet Connection"));
+        assert!(!looks_like_vpn(false, "Hyper-V Virtual Ethernet Adapter"));
+        let bridge = "Microsoft Network Adapter Multiplexor Driver";
+        assert!(!looks_like_vpn(false, bridge));
+    }
+
+    #[test]
+    fn notices_a_nap() {
+        let naps = Naps::watch();
+        assert!(!naps.registration.is_null(), "Windows doesn't tell");
+        // SAFETY: doesn't use its pointers.
+        let tell = |event| unsafe { count_naps(null(), event, null()) };
+        tell(PBT_APMRESUMEAUTOMATIC);
+        assert!(!naps.any());
+        tell(PBT_APMSUSPEND);
+        assert!(naps.any());
+        assert!(!Naps::watch().any(), "that was before");
+    }
+
+    #[test]
+    fn a_fast_card_is_not_on_the_slow_band() {
+        assert!(fits(2412, 144_000_000));
+        assert!(fits(2412, 574_000_000));
+        assert!(!fits(2412, 1_201_000_000));
+        assert!(fits(5200, 1_201_000_000));
     }
 
     #[test]
