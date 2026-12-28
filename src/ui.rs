@@ -6,8 +6,11 @@ use std::cell::RefCell;
 use std::mem::take;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
@@ -20,6 +23,7 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -28,7 +32,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use lagnosis::engine::{Adapter, Choices, Engine, Error, Link, Report, Tweak};
-use lagnosis::lag::{graphs, usual, Cause, Ping, Rating, Recording, Verdict};
+use lagnosis::lag::{merged, Bar, Cause, Page, Ping, Rating, Recording, Verdict, BARS};
 use lagnosis::measure;
 use lagnosis::settings::{Settings, Store, Theme};
 use lagnosis::wlan::Client;
@@ -62,6 +66,9 @@ const TIMER_PULSE: usize = 6;
 // Missing from windows-sys: the tray icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
+/// The page for the lag check comes first.
+const CHECK_PAGE: WPARAM = 0;
+
 /// Any switch or theme. What it says applies at once.
 const ID_OPTION: i32 = 101;
 const ID_CHECK: i32 = 102;
@@ -69,6 +76,8 @@ const ID_COPY: i32 = 103;
 const ID_FIX: i32 = 104;
 const ID_LINK: i32 = 105;
 const ID_QUIT: i32 = 106;
+/// Opens the page of Windows that the next step is about.
+const ID_OPEN: i32 = 107;
 /// Pictures.
 const ID_ICON: i32 = 111;
 const ID_EMBLEM: i32 = 112;
@@ -86,8 +95,8 @@ const CF_UNICODETEXT: u32 = 13;
 const SS_OWNERDRAW: u32 = 0xd;
 const SS_NOPREFIX: u32 = 0x80;
 
-// Sizes at 100% scaling. A graph has a bar of five pixels for every second.
-const WIDTH: i32 = 5 * measure::LENGTH.as_secs() as i32 + 2 * paint::PADDING;
+// Sizes at 100% scaling.
+const WIDTH: i32 = 357;
 const MARGIN: i32 = 16;
 const CLIENT: (i32, i32) = (WIDTH + 2 * MARGIN, 560);
 const TABS: i32 = 36;
@@ -112,7 +121,7 @@ const ABOUT_NOTES: &str =
 const CREDIT: &str = "Gruvbox colours by morhetz, base16 version by Dawid Kurek.";
 
 const INTRO: &str = "Why does your Wi-Fi lag?\n\
-     One minute of pings shows whether it is your Wi-Fi, your internet or this PC.";
+     A few minutes of pings show whether it is your Wi-Fi, your internet or this PC.";
 const NOTES: &str = "Pause downloads first. They cause lag themselves.\n\
      Windows may ask for your location. The check looks at nearby networks. Without them it \
      can tell you less.";
@@ -194,11 +203,21 @@ struct App {
     zoom: f32,
     view: View,
     emblem: Emblem,
-    rows: [Row; 2],
+    graphs: Graphs,
     /// A running lag check. It stops once this is gone.
     check: Option<Check>,
     /// The last one that finished, and the adapter it was about.
     last: Option<(Adapter, Verdict)>,
+    /// How a check ended that nobody has seen yet.
+    news: Option<News>,
+    /// When the last one ended.
+    ended: Option<Instant>,
+}
+
+struct News {
+    headline: String,
+    /// Whether a notification has said so.
+    told: bool,
 }
 
 /// What the page for the lag check shows.
@@ -219,25 +238,51 @@ impl View {
     fn is_after_a_check(self) -> bool {
         matches!(self, View::Result | View::Fixed)
     }
+
+    fn has_graphs(self) -> bool {
+        self == View::Running || self.is_after_a_check()
+    }
 }
 
 struct Check {
     adapter: Adapter,
     progress: Receiver<Progress>,
-    /// To the router and to two servers on the internet.
-    pings: [Vec<Ping>; 3],
+    /// Only the pings so far.
+    seen: Recording,
+    /// Whether that is enough for a result.
+    has_result: bool,
+    /// Set when someone doesn't want to wait for more.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Check {
     /// How many seconds have passed.
     fn passed(&self) -> f32 {
-        self.pings[0].last().map_or(0.0, |ping| ping.at)
+        self.seen.pings.last().map_or(0.0, |ping| ping.at)
+    }
+
+    /// What there is to say while it runs.
+    fn story(&self, so_far: &Verdict) -> String {
+        const HINT: &str = "You can hide this window and use your PC, just not for downloads.";
+
+        if self.stopped.load(Relaxed) {
+            return "One moment\nThe last replies are coming in.".into();
+        }
+        if !self.has_result {
+            return format!("Checking\nThis takes 1 to 5 minutes. {HINT}");
+        }
+        let left = match (measure::LONGEST.as_secs_f32() - self.passed()) / 60.0 {
+            minutes if minutes > 1.0 => format!("{} minutes", minutes.ceil()),
+            _ => "a minute".into(),
+        };
+        format!("{}\nUp to {left} left. {HINT}", so_far.so_far())
     }
 }
 
 enum Progress {
     Ping(usize, Ping),
-    Done(Result<Recording, Error>),
+    HasResult,
+    Done(Result<Box<Recording>, Error>),
 }
 
 struct Controls {
@@ -247,6 +292,7 @@ struct Controls {
     emblem: HWND,
     story: HWND,
     progress: HWND,
+    open: HWND,
     next: HWND,
     rows: [HWND; 2],
     legend: HWND,
@@ -356,8 +402,15 @@ unsafe fn register_class(name: PCWSTR, proc: WNDPROC) {
 }
 
 unsafe fn show(window: HWND) {
+    // Before the window comes to the front, because that ends the news.
+    with_app(|app| {
+        if app.news.is_some() {
+            app.turn_to_check();
+        }
+    });
     ShowWindow(window, SW_SHOWNORMAL);
     SetForegroundWindow(window);
+    with_app(App::forget_news);
 }
 
 unsafe extern "system" fn main_proc(
@@ -410,6 +463,11 @@ unsafe extern "system" fn main_proc(
                     with_app(App::copy_result);
                 }
                 ID_FIX => tell_if_unsaved(window, with_app(App::fix)),
+                ID_OPEN => {
+                    if let Some(page) = with_app(|a| a.page()).flatten() {
+                        open(window, page);
+                    }
+                }
                 ID_LINK => {
                     let page = wide(&format!("https://{LINK}"));
                     let (verb, none) = (w!("open"), null());
@@ -427,8 +485,20 @@ unsafe extern "system" fn main_proc(
             with_app(|a| a.dress(false));
             return DefWindowProcW(window, message, wparam, lparam);
         }
+        WM_ACTIVATE => {
+            // The tray icon's menu activates the window even while it is hidden.
+            if wparam as u32 & 0xffff != WA_INACTIVE && IsWindowVisible(window) != 0 {
+                with_app(App::forget_news);
+            }
+            // Windows puts the keyboard focus where it belongs.
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         WM_TRAY => match lparam as u32 & 0xffff {
             NIN_SELECT | NIN_KEYSELECT => show(window),
+            NIN_BALLOONUSERCLICK => {
+                with_app(App::turn_to_check); // whether that is news or not
+                show(window);
+            }
             WM_CONTEXTMENU => tray_menu(
                 window,
                 (wparam & 0xffff) as i16 as i32,
@@ -485,6 +555,30 @@ unsafe fn tell_if_unsaved(window: HWND, outcome: Option<Result<(), Error>>) {
         let text = wide(&format!("Your settings could not be saved.\n\n{e}"));
         MessageBoxW(window, text.as_ptr(), TITLE, MB_ICONERROR);
     }
+}
+
+unsafe fn open(window: HWND, page: Page) {
+    let mut folder = [0; MAX_PATH as usize];
+    GetSystemDirectoryW(folder.as_mut_ptr(), MAX_PATH);
+    let (file, details) = match page {
+        Page::Location => ("ms-settings:privacy-location".into(), null()),
+        // The advanced settings of the current power plan. With the full path,
+        // no other file of that name can get in between.
+        Page::PowerOptions => {
+            let length = folder.iter().position(|&c| c == 0).unwrap_or(0);
+            let folder = String::from_utf16_lossy(&folder[..length]);
+            (format!(r"{folder}\control.exe"), w!("powercfg.cpl,,3"))
+        }
+    };
+    let (verb, file) = (w!("open"), wide(&file));
+    ShellExecuteW(
+        window,
+        verb,
+        file.as_ptr(),
+        details,
+        folder.as_ptr(),
+        SW_SHOWNORMAL,
+    );
 }
 
 unsafe fn erase(window: HWND, dc: HDC) {
@@ -654,6 +748,7 @@ impl App {
             welcome: text(check, "", Style::Welcome),
             story: text(check, "", Style::Story),
             progress: picture(check, ID_PROGRESS),
+            open: button(check, "", ID_OPEN),
             next: text(check, "", Style::Next),
             rows: [ID_ROW; 2].map(|id| picture(check, id)),
             legend: picture(check, ID_LEGEND),
@@ -688,6 +783,7 @@ impl App {
         };
         for (button, kind) in [
             (controls.fix, Kind::Main),
+            (controls.open, Kind::OnNext),
             (controls.link, Kind::Link),
             (controls.quit, Kind::OnCard),
         ] {
@@ -720,9 +816,11 @@ impl App {
             zoom: 1.0,
             view: View::Start,
             emblem: IN_STEP,
-            rows: Default::default(),
+            graphs: Graphs::default(),
             check: None,
             last: None,
+            news: None,
+            ended: None,
         }
     }
 
@@ -875,6 +973,7 @@ impl App {
         let result = self.view.is_after_a_check();
         let fixable =
             self.view == View::Result && self.last.as_ref().is_some_and(|(_, v)| v.fixable());
+        let opens = self.page().is_some();
         // SAFETY: handles from `new`.
         unsafe {
             let show = |control, on| {
@@ -890,6 +989,7 @@ impl App {
             show(c.notes, self.view == View::Start);
             show(c.progress, self.view == View::Running);
             show(c.next, result && GetWindowTextLengthW(c.next) > 0);
+            show(c.open, opens);
             show(c.fix, fixable);
             show(c.check, true);
             show(c.copy, result);
@@ -925,7 +1025,12 @@ impl App {
                 place(c.progress, left, y, width, s(4));
                 y += s(14);
             } else if GetWindowTextLengthW(c.next) > 0 {
-                let height = Style::Next.height(&text_of(c.next), width);
+                let mut height = Style::Next.height(&text_of(c.next), width);
+                if opens {
+                    let x = left + s(paint::PADDING);
+                    place(c.open, x, y + height, wide(c.open) + s(28), s(30));
+                    height += s(30 + 12);
+                }
                 place(c.next, left, y, width, height);
                 y += height + s(10);
             }
@@ -990,6 +1095,13 @@ impl App {
         }
     }
 
+    /// Turns to the page with the result, whichever one was open.
+    fn turn_to_check(&mut self) {
+        // SAFETY: handle from `new`. The control doesn't notify us of this.
+        unsafe { SendMessageW(self.tabs, TCM_SETCURSEL, CHECK_PAGE, 0) };
+        self.show_selected_page();
+    }
+
     // --- Wi-Fi ---
 
     /// Applies the saved choices and shows where things stand.
@@ -1050,6 +1162,7 @@ impl App {
 
     fn shut_down(&mut self) {
         self.closing = true;
+        self.check = None; // its threads end with the program at the latest
         if let Some(client) = self.client.take() {
             self.engine.release_all(&client);
             self.mark_autoconfig(self.engine.holds_autoconfig());
@@ -1190,8 +1303,18 @@ impl App {
 
     fn start_or_stop_check(&mut self) {
         if self.check.is_some() {
+            self.follow_check(); // it may have come to an end just now
+            let Some(check) = &self.check else { return };
+            if check.has_result {
+                // It follows within a second, with the last replies.
+                check.stopped.store(true, Relaxed);
+                return self.follow_check();
+            }
             self.end_check();
             return self.show_last();
+        }
+        if self.has_just_ended() {
+            return;
         }
         let connected = self.report().map(|r| r.adapter.clone());
         let Some(adapter) = connected.filter(|a| a.link == Link::Connected) else {
@@ -1199,17 +1322,33 @@ impl App {
             return self.show(View::Message, story, "");
         };
         let (id, (send, receive)) = (adapter.id, mpsc::channel());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
         thread::spawn(move || {
-            let result = measure::run(id, |target, ping| {
-                send.send(Progress::Ping(target, ping)).is_ok()
-            });
-            let _ = send.send(Progress::Done(result)); // nobody listens after Stop
+            // If nobody listens any more, the check ends as well.
+            let on_ping = |target, ping| {
+                let heard = send.send(Progress::Ping(target, ping)).is_ok();
+                heard && !stop.load(Relaxed)
+            };
+            let enough = |seen: &Recording| {
+                let certain = Verdict::of(seen.clone()).is_certain();
+                if certain {
+                    stop.store(true, Relaxed); // the last replies are all that is missing
+                }
+                send.send(Progress::HasResult).is_err() || certain
+            };
+            let result = measure::run(id, on_ping, enough);
+            let _ = send.send(Progress::Done(result.map(Box::new)));
         });
         self.check = Some(Check {
             adapter,
             progress: receive,
-            pings: Default::default(),
+            seen: Recording::default(),
+            has_result: false,
+            stopped,
         });
+        self.forget_news();
+        self.update_tray();
         self.emblem = IN_STEP;
         // SAFETY: valid window owned by this thread.
         unsafe {
@@ -1223,60 +1362,108 @@ impl App {
         self.follow_check();
     }
 
+    /// Then a click was still meant for the button to stop it, which was in the
+    /// place of the one that is there now.
+    fn has_just_ended(&self) -> bool {
+        const TOO_SOON: Duration = Duration::from_millis(700);
+        self.ended.is_some_and(|at| at.elapsed() < TOO_SOON)
+    }
+
     /// Shows what the running check has seen so far, or its result.
     fn follow_check(&mut self) {
         let Some(check) = &mut self.check else { return };
         let mut result = None;
         for progress in check.progress.try_iter() {
             match progress {
-                Progress::Ping(target, ping) => check.pings[target].push(ping),
+                Progress::Ping(0, ping) => check.seen.pings.push(ping),
+                Progress::Ping(server, ping) => check.seen.internet[server - 1].push(ping),
+                Progress::HasResult => check.has_result = true,
                 Progress::Done(r) => result = Some(r),
             }
         }
-        match result {
-            None => {
-                let left = match measure::LENGTH.as_secs() - check.passed() as u64 {
-                    1 => "1 second".into(),
-                    n => format!("{n} seconds"),
-                };
-                let story = format!(
-                    "Checking\n{left} left. You can hide this window and keep using your PC, \
-                     just not for downloads."
-                );
-                self.show(View::Running, &story, "");
-            }
-            Some(Ok(recording)) => {
-                let adapter = check.adapter.clone();
-                let mut verdict = Verdict::of(recording);
-                if let Some((before, last)) = &self.last {
-                    if before.id == adapter.id {
-                        verdict = verdict.after(last);
+        let Some(result) = result else {
+            return self.show_running();
+        };
+        let adapter = check.adapter.clone();
+        self.end_check();
+        let story = match result {
+            Ok(recording) => match recording.cut_short() {
+                Some(reason) => format!("The check was cut short\n{reason} Please check again."),
+                None => {
+                    let mut verdict = Verdict::of(*recording);
+                    if let Some((before, last)) = &self.last {
+                        if before.id == adapter.id {
+                            verdict = verdict.after(last);
+                        }
                     }
+                    let headline = verdict.headline();
+                    self.last = Some((adapter, verdict));
+                    self.show_last();
+                    return self.announce(headline);
                 }
-                self.last = Some((adapter, verdict));
-                self.end_check();
-                self.show_last();
-            }
-            Some(Err(e)) => {
-                self.end_check();
-                self.show(View::Message, &format!("The check could not run\n{e}."), "");
-            }
+            },
+            Err(e) => format!("The check could not run\n{e}."),
+        };
+        self.show(View::Message, &story, "");
+        self.announce(story.lines().next().unwrap_or_default());
+    }
+
+    /// Shows what the running check has seen, if anyone can see that.
+    fn show_running(&mut self) {
+        // SAFETY: only looks at our window.
+        let hidden = unsafe { IsWindowVisible(self.window) == 0 || IsIconic(self.window) != 0 };
+        let Some(check) = &self.check else { return };
+        if hidden && self.view == View::Running {
+            return;
         }
+        // The same rules as for the result, so that the two agree.
+        let so_far = Verdict::of(check.seen.clone());
+        let story = check.story(&so_far);
+        self.graphs = Graphs::running(&so_far);
+        self.show(View::Running, &story, "");
+    }
+
+    /// Tells someone who has turned to something else how the check ended.
+    fn announce(&mut self, headline: &str) {
+        // SAFETY: only looks at our window and at which one is in front.
+        let (shown, front) = unsafe { (IsWindowVisible(self.window), GetForegroundWindow()) };
+        if shown == 0 || front != self.window {
+            self.news = Some(News {
+                headline: headline.into(),
+                told: false,
+            });
+        }
+        self.update_tray();
+    }
+
+    /// Someone looks at the window, or wants a new result.
+    fn forget_news(&mut self) {
+        let Some(news) = self.news.take() else { return };
+        if news.told && self.in_tray {
+            // An empty text takes back a notification that is still there.
+            let mut data = self.tray_data();
+            data.uFlags |= NIF_INFO;
+            // SAFETY: `data` is fully initialised and only read.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
+        self.update_tray();
     }
 
     fn end_check(&mut self) {
         self.check = None;
+        self.ended = Some(Instant::now());
         // SAFETY: valid window owned by this thread.
         unsafe {
             KillTimer(self.window, TIMER_CHECK);
             KillTimer(self.window, TIMER_PULSE);
         }
+        self.update_tray();
     }
 
     /// Lets the symbol follow the replies: its right half is as late as the
     /// slowest one within this second.
     fn pulse(&mut self) {
-        let newest = self.rows.iter().filter_map(|row| row.bars.last());
+        let newest = self.graphs.rows.iter().filter_map(|row| row.bars.last());
         let counting = newest.filter(|bar| bar.counts);
         let slowest = counting.max_by(|a, b| a.height.total_cmp(&b.height));
         let (lag, tone) = slowest.map_or((0.0, Tone::Quick), |bar| {
@@ -1298,14 +1485,26 @@ impl App {
         let Some((_, v)) = &self.last else {
             return self.show(View::Start, INTRO, "");
         };
-        let (story, next) = (format!("{}\n{}", v.headline(), v.why()), v.next_step());
+        let (mut story, next) = (format!("{}\n{}", v.headline(), v.why()), v.next_step());
+        if let Some(reason) = v.cut_short() {
+            story += &format!(" {reason} This is about the time before.");
+        }
+        self.graphs = Graphs::result(v);
         self.show(View::Result, &story, next);
+    }
+
+    /// The page of Windows for the next step on screen.
+    fn page(&self) -> Option<Page> {
+        let last = self.last.as_ref().filter(|_| self.view == View::Result);
+        last.and_then(|(_, verdict)| verdict.page())
     }
 
     /// Shows a headline with a text below it, and maybe what to do next.
     fn show(&mut self, view: View, story: &str, next: &str) {
         self.view = view;
-        self.rows = self.rows();
+        if !view.has_graphs() {
+            self.graphs = Graphs::default();
+        }
         self.emblem = match (view, &self.last) {
             (View::Running, _) => self.emblem, // moves by itself
             (_, Some((_, v))) if view.is_after_a_check() => sign_of(v),
@@ -1315,7 +1514,7 @@ impl App {
             },
         };
         let c = &self.controls;
-        let with_graphs = view == View::Running || view.is_after_a_check();
+        let with_graphs = view.has_graphs();
         set_text(if with_graphs { c.story } else { c.welcome }, story);
         let next = if next.is_empty() {
             String::new()
@@ -1323,7 +1522,13 @@ impl App {
             format!("Next step\n{next}")
         };
         set_text(c.next, &next);
-        set_text(c.legend, &legend(&self.rows));
+        let open = match self.page() {
+            Some(Page::Location) => "Open &location settings",
+            Some(Page::PowerOptions) => "Open &power options",
+            None => "",
+        };
+        set_text(c.open, open);
+        set_text(c.legend, &self.graphs.legend());
         let check = match view {
             View::Start => "&Start check",
             View::Message => "&Try again",
@@ -1331,7 +1536,7 @@ impl App {
             View::Result | View::Fixed => "&Check again",
         };
         set_text(c.check, check);
-        for (row, control) in self.rows.iter().zip(c.rows) {
+        for (row, control) in self.graphs.rows.iter().zip(c.rows) {
             let rating = row
                 .rating
                 .map(|rating| format!("{rating:?}"))
@@ -1347,44 +1552,6 @@ impl App {
         self.lay_out_check();
     }
 
-    /// How the Wi-Fi and the internet do, as far as this view shows that.
-    fn rows(&self) -> [Row; 2] {
-        let ([wifi, internet], numbers, ratings) = match (self.view, &self.check, &self.last) {
-            (View::Running, Some(check), _) => {
-                let pings = check.pings.each_ref().map(|pings| &pings[..]);
-                let numbers = usual(pings).map(|ms| match ms {
-                    Some(ms) => format!("{:.0} ms", ms.max(1.0)),
-                    None => String::new(),
-                });
-                (graphs(pings), numbers, [None; 2])
-            }
-            (view, _, Some((_, v))) if view.is_after_a_check() => {
-                let parts = [v.wifi, v.internet];
-                let numbers = parts.map(|part| match part {
-                    Some(part) => part.to_string(),
-                    None => "no answer".into(),
-                });
-                (
-                    v.graphs(),
-                    numbers,
-                    parts.map(|part| part.map(|part| part.rating)),
-                )
-            }
-            _ => return Default::default(),
-        };
-        let [first, second] = numbers;
-        [
-            ("Wi-Fi", ratings[0], first, wifi),
-            ("Internet", ratings[1], second, internet),
-        ]
-        .map(|(name, rating, numbers, bars)| Row {
-            name,
-            rating,
-            numbers,
-            bars,
-        })
-    }
-
     /// Paints what only the app knows about.
     unsafe fn draw(&self, item: &DRAWITEMSTRUCT) {
         let (dc, area) = (item.hDC, &item.rcItem);
@@ -1392,11 +1559,11 @@ impl App {
             ID_EMBLEM => paint::emblem(dc, area, self.emblem),
             ID_PROGRESS => {
                 let passed = self.check.as_ref().map_or(0.0, Check::passed);
-                paint::progress(dc, area, passed / measure::LENGTH.as_secs_f32());
+                paint::progress(dc, area, passed / measure::LONGEST.as_secs_f32());
             }
             _ => {
                 let which = usize::from(item.hwndItem == self.controls.rows[1]);
-                paint::row(dc, area, &self.rows[which]);
+                paint::row(dc, area, &self.graphs.rows[which]);
             }
         }
     }
@@ -1414,6 +1581,9 @@ impl App {
 
     /// Stops the scans that the result blames.
     fn fix(&mut self) -> Result<(), Error> {
+        if self.has_just_ended() {
+            return Ok(());
+        }
         let mut settings = self.settings;
         settings.choices.disable_background_scan = true;
         self.store.save(&settings)?;
@@ -1455,12 +1625,13 @@ impl App {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = self.icons.small.0;
-        let state = match self.active_tweaks() {
-            Some(active) => tweaks_active(active),
-            None => "Wi-Fi not connected".into(),
+        let state = match (&self.check, &self.news, self.active_tweaks()) {
+            (Some(_), ..) => "Checking".into(),
+            (_, Some(news), _) => news.headline.clone(),
+            (.., Some(active)) => tweaks_active(active),
+            (.., None) => "Wi-Fi not connected".into(),
         };
-        let tip = wide(&format!("Lagnosis\n{state}"));
-        data.szTip[..tip.len()].copy_from_slice(&tip);
+        fill_in(&mut data.szTip, &format!("Lagnosis\n{state}"));
         data
     }
 
@@ -1468,17 +1639,45 @@ impl App {
     /// taskbar is.
     fn update_tray(&mut self) {
         let mut data = self.tray_data();
+        let news = self.news.as_mut().filter(|n| !n.told && may_interrupt());
+        if let Some(news) = &news {
+            data.uFlags |= NIF_INFO;
+            data.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;
+            fill_in(&mut data.szInfoTitle, &news.headline);
+            fill_in(&mut data.szInfo, "Click to see more.");
+        }
+        let how = if self.in_tray { NIM_MODIFY } else { NIM_ADD };
         // SAFETY: `data` is fully initialised and only read.
-        unsafe {
-            if self.in_tray {
-                Shell_NotifyIconW(NIM_MODIFY, &data);
-            } else if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
-                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &data);
-                self.in_tray = true;
-            }
+        let done = unsafe { Shell_NotifyIconW(how, &data) } != 0;
+        if let Some(news) = news {
+            news.told = done; // or the next update tries again
+        }
+        if done && !self.in_tray {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            // SAFETY: as above.
+            unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
+            self.in_tray = true;
         }
     }
+}
+
+/// Copies a text into a field that Windows gave a fixed size. What doesn't fit
+/// is left out.
+fn fill_in(field: &mut [u16], text: &str) {
+    field.fill(0);
+    let room = field.len() - 1; // a zero ends the text
+    for (to, from) in field[..room].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+}
+
+/// Not while a game or a film fills the screen, nor while the PC is locked:
+/// nobody would see the notification, and it doesn't come back.
+fn may_interrupt() -> bool {
+    let mut state = QUNS_ACCEPTS_NOTIFICATIONS;
+    // SAFETY: valid out-pointer.
+    unsafe { SHQueryUserNotificationState(&mut state) };
+    state >= QUNS_ACCEPTS_NOTIFICATIONS
 }
 
 fn tweaks_active(number: usize) -> String {
@@ -1509,15 +1708,66 @@ fn sign_of(v: &Verdict) -> Emblem {
     Emblem { lag: 1.0, tone }
 }
 
-/// Names the colours in the graphs, in the order that `paint::legend` expects.
-fn legend(rows: &[Row; 2]) -> String {
-    let excused = |row: &Row| row.bars.iter().any(|bar| !bar.counts);
-    let grey = match rows.each_ref().map(excused) {
-        [true, _] => ", harmless", // the router was just too busy for pings
-        [false, true] => ", due to the Wi-Fi",
-        [false, false] => "",
-    };
-    format!("in time, late, lost{grey}")
+/// How the Wi-Fi and the internet did, with a graph each.
+#[derive(Default)]
+struct Graphs {
+    rows: [Row; 2],
+    /// How long each bar stands for.
+    seconds: usize,
+}
+
+impl Graphs {
+    /// The last minute of a check that still runs.
+    fn running(so_far: &Verdict) -> Self {
+        let parts = [so_far.wifi, so_far.internet];
+        let bars = so_far.graphs();
+        let first = bars.iter().map(Vec::len).max().unwrap_or(0);
+        let first = first.saturating_sub(BARS);
+        Graphs {
+            seconds: 1,
+            rows: rows(
+                parts.map(|part| (None, part.map_or(String::new(), |p| p.so_far()))),
+                bars.map(|bars| bars.into_iter().skip(first).collect()),
+                BARS,
+            ),
+        }
+    }
+
+    /// The whole check.
+    fn result(verdict: &Verdict) -> Self {
+        let (seconds, bars) = merged(verdict.graphs());
+        let room = bars.iter().map(Vec::len).max().unwrap_or(0);
+        let about = [verdict.wifi, verdict.internet].map(|part| match part {
+            Some(part) => (Some(part.rating), part.to_string()),
+            None => (None, "no answer".into()),
+        });
+        Graphs {
+            seconds,
+            rows: rows(about, bars, room),
+        }
+    }
+
+    /// Names the colours, in the order that `paint::legend` expects.
+    fn legend(&self) -> String {
+        let length = match self.seconds {
+            1 => "a second".into(),
+            n => format!("{n} seconds"),
+        };
+        format!("in time, late, lost, doesn't count, each bar is {length}")
+    }
+}
+
+fn rows(about: [(Option<Rating>, String); 2], bars: [Vec<Bar>; 2], room: usize) -> [Row; 2] {
+    let ([wifi, internet], [on_wifi, beyond]) = (about, bars);
+    [("Wi-Fi", wifi, on_wifi), ("Internet", internet, beyond)].map(
+        |(name, (rating, numbers), bars)| Row {
+            name,
+            rating,
+            numbers,
+            bars,
+            room,
+        },
+    )
 }
 
 /// Leaves unchanged text alone, which avoids flicker.
@@ -1611,6 +1861,15 @@ mod tests {
             assert!(width <= WIDTH - 2 * 14 - 36 - 12, "{text}: {width}");
         }
         look.delete_fonts();
+    }
+
+    #[test]
+    fn long_texts_are_cut_off() {
+        let mut field = [7; 6];
+        fill_in(&mut field, "abc");
+        assert_eq!(field, [97, 98, 99, 0, 0, 0]);
+        fill_in(&mut field, "abcdefgh");
+        assert_eq!(field, [97, 98, 99, 100, 101, 0]);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! Takes the measurements for a lag check: pings the router and the internet
-//! for about a minute, and notes what Windows and the Wi-Fi card do meanwhile.
+//! for one to five minutes, and notes what Windows and the Wi-Fi card do
+//! meanwhile.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,12 +21,17 @@ use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+use crate::driver::Driver;
 use crate::engine::{AdapterId, Error, Radio, Tweak};
-use crate::lag::{Nearby, Ping, PowerSaving, Recording};
+use crate::lag::{Ended, Ping, PowerSaving, Recording};
 use crate::wlan::{check, Client, Event, EventLog};
 
-/// Windows scans once a minute, so this is sure to include a whole scan.
-pub const LENGTH: Duration = Duration::from_secs(65);
+/// Nothing can be said before this. Windows scans once a minute, so this is
+/// sure to include a whole scan.
+pub const SHORTEST: Duration = Duration::from_secs(65);
+/// Lag that comes and goes takes longer, but nobody wants to wait for more.
+pub const LONGEST: Duration = Duration::from_secs(300);
+const JUDGE_EVERY: Duration = Duration::from_secs(30);
 /// About as often as a game talks to its server.
 const PING_EVERY: Duration = Duration::from_millis(40);
 /// Often enough to notice a freeze, without bothering someone else's server.
@@ -33,15 +40,37 @@ const PING_INTERNET_EVERY: Duration = Duration::from_millis(200);
 /// Google's. With two of them, trouble at one isn't mistaken for lag.
 const INTERNET: [[u8; 4]; 2] = [[1, 1, 1, 1], [8, 8, 8, 8]];
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// With this much time between two looks, the PC slept or Windows stopped this
+/// program, as it does once the lid is closed.
+const ASLEEP: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Measures for `LENGTH`, or until `on_ping` returns false. That is called on
-/// other threads with every ping as it comes in, and with what was pinged: 0
-/// is the router, 1 and 2 are servers on the internet.
+/// Two settings of a power plan, each with the group it is in: "Power Saving
+/// Mode" under "Wireless Adapter Settings", and "Link State Power Management"
+/// under "PCI Express".
+const WIRELESS: [GUID; 2] = [
+    GUID::from_u128(0x19cbb8fa_5279_450e_9fac_8a3d5fedd0c1),
+    GUID::from_u128(0x12bbebe6_58d6_4636_95bb_3217ef867c1a),
+];
+const PCI_EXPRESS: [GUID; 2] = [
+    GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20),
+    GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5),
+];
+
+/// Pings the router and the internet, and looks around meanwhile. Takes
+/// `LONGEST` at most. Ends sooner once `enough` says so, which is asked after
+/// `SHORTEST` and then every now and then, or once `on_ping` returns false.
+/// That gets every ping as it comes in, and what was pinged: 0 is the router, 1
+/// and 2 are servers on the internet.
+///
+/// Also ends when something changes that the result depends on. The recording
+/// then has only what came before that, however little it is.
 pub fn run(
     id: AdapterId,
-    on_ping: impl Fn(usize, Ping) -> bool + Sync,
+    mut on_ping: impl FnMut(usize, Ping) -> bool,
+    mut enough: impl FnMut(&Recording) -> bool,
 ) -> Result<Recording, Error> {
+    let _awake = Awake::keep();
     let adapter = luid(id)?;
     let router = Route::through(adapter)?;
     let [cloudflare, google] = INTERNET.map(|address| Route {
@@ -55,106 +84,222 @@ pub fn run(
     ];
     let client = Client::open()?;
     let log = EventLog::open()?;
-    let settings = Tweak::ALL.map(|tweak| client.get(id, tweak).ok());
-    let traffic_before = traffic(adapter);
+    let settings = || Tweak::ALL.map(|tweak| client.get(id, tweak).ok());
+    // Complete at any time, so that it can be judged in between.
+    let mut seen = Recording {
+        settings: settings(),
+        mhz: client.frequency(id).ok(),
+        driver: Driver::of(id),
+        ..Recording::default()
+    };
+    let in_use = is_in_use(id);
+    let before = counters(adapter);
     let (start, clock) = (Instant::now(), SystemTime::now());
 
-    let mut signals = Vec::new();
-    let mut mhz = client.frequency(id).ok();
-    let mut loads = Vec::new();
-    let mut nearby: Option<Nearby> = None;
-    let mut list_error = None;
-    let mut look = || {
-        signals.extend(client.signal(id));
-        match client.nearby(id) {
-            Ok(seen) => {
-                let nearby = nearby.get_or_insert_default();
-                nearby.uses_80211k |= seen.router_uses_80211k;
-                mhz = Some(seen.mhz);
-                loads.extend(seen.busy);
-                let heard = seen.far.iter().filter_map(|t| t.duration_since(clock).ok());
-                nearby.away.extend(heard.map(|t| t.as_secs_f32()));
-            }
-            Err(e) => list_error = Some(e.code),
+    let (mut signals, mut loads) = (Vec::new(), Vec::new());
+    let mut access_point = None;
+    let (mut arrived, mut looked) = (0.0, 0.0);
+    // Adds what there is to see. Returns why the check is over, if it is.
+    let mut look = |seen: &mut Recording| {
+        let now = start.elapsed().as_secs_f32();
+        let (signal, networks) = (client.signal(id), client.nearby(id));
+        let (events, after) = (log.events(id), counters(adapter));
+        let settings = settings();
+        let other_way = in_use && uses(id) == Some(false);
+
+        // The result depends on these, so they have to stay the same. Sleep and
+        // other connections come first: they make Windows drop the Wi-Fi.
+        if now - looked > ASLEEP.as_secs_f32() {
+            return Some(Ended::Asleep);
         }
+        if other_way {
+            return Some(Ended::OtherWay);
+        }
+        seen.disconnected = events.iter().any(|(_, e)| *e == Event::Disconnected);
+        if seen.disconnected {
+            return Some(Ended::Done);
+        }
+        let mut pairs = seen.settings.iter().zip(&settings);
+        if pairs.any(|(then, now)| then.is_some() && now.is_some() && then != now) {
+            return Some(Ended::Tweaked);
+        }
+
+        signals.extend(signal);
+        seen.signal = signals
+            .iter()
+            .sum::<i32>()
+            .checked_div(signals.len() as i32);
+        match networks {
+            Ok(around) => {
+                let nearby = seen.nearby.get_or_insert_default();
+                nearby.uses_80211k |= around.router_uses_80211k;
+                let here = (around.router, around.mhz);
+                let before = access_point.replace(here);
+                if before.is_some_and(|before| has_moved(before, here)) {
+                    seen.moved.push(now);
+                    arrived = now;
+                }
+                let since = |at: &SystemTime| at.duration_since(clock).ok();
+                let heard = around.far.iter().filter_map(since);
+                // Seen from a new channel, the old one may be far away. That the
+                // card was there before is no scan.
+                let heard = heard.map(|t| t.as_secs_f32()).filter(|t| *t >= arrived);
+                nearby.away.extend(heard);
+                // A network not heard again shows up in every later look.
+                nearby.away.sort_by(f32::total_cmp);
+                nearby.away.dedup();
+                seen.mhz = Some(around.mhz);
+                loads.extend(around.busy);
+                seen.busy =
+                    (!loads.is_empty()).then(|| loads.iter().sum::<f32>() / loads.len() as f32);
+            }
+            Err(e) => seen.list_error = Some(e.code),
+        }
+        let scans = events.iter().filter(|(_, e)| *e == Event::ScanFinished);
+        seen.windows_scans = scans
+            .map(|(at, _)| at.duration_since(start).as_secs_f32())
+            .collect();
+        if let (Some(before), Some(after)) = (&before, after) {
+            let bytes = [
+                after.InOctets.saturating_sub(before.InOctets),
+                after.OutOctets.saturating_sub(before.OutOctets),
+            ];
+            seen.traffic.push((now, bytes));
+            let speeds = [after.ReceiveLinkSpeed, after.TransmitLinkSpeed];
+            seen.link_speed = Some(speeds).filter(|s| !s.contains(&u64::MAX)); // stands for unknown
+        }
+        seen.power_saving = stronger(seen.power_saving, power_saving(WIRELESS));
+        seen.pci_express = stronger(seen.pci_express, power_saving(PCI_EXPRESS));
+        looked = start.elapsed().as_secs_f32();
+        None
     };
 
-    let ping_along = |target: usize| {
+    let stop = AtomicBool::new(false);
+    let ping_along = |target: usize, tell: &Sender<Result<(usize, Ping), Error>>| {
         let (route, every) = targets[target];
         let mut pinger = Pinger::new(route)?;
-        let mut pings = Vec::new();
-        let (mut next, mut wanted) = (Duration::ZERO, true);
+        let mut next = Duration::ZERO;
         loop {
             let now = start.elapsed();
-            wanted &= now < LENGTH;
+            let wanted = now < LONGEST && !stop.load(Relaxed);
             if wanted && now >= next {
                 pinger.send(now.as_secs_f32());
                 next = (next + every).max(now);
             }
-            if !wanted && (pinger.waiting.is_empty() || now > LENGTH + 2 * TIMEOUT) {
-                return Ok(pings);
+            if !wanted && pinger.waiting.is_empty() {
+                return Ok(());
             }
             pinger.wait(if wanted { next - now } else { every });
             while let Some(ping) = pinger.oldest_done() {
-                pings.push(ping);
-                wanted &= on_ping(target, ping);
+                let _ = tell.send(Ok((target, ping))); // is heard until the end
             }
         }
     };
 
     // Looking around may take a moment, so the pings get their own threads.
-    // Nothing is sent over the channel: it closes when they are done.
-    let (pinging, pings_done) = mpsc::channel::<()>();
-    let [pings, cloudflare, google] = thread::scope(|scope| {
-        let threads = [0, 1, 2].map(|target| {
-            let (ping_along, pinging) = (&ping_along, pinging.clone());
+    let (tell, heard) = mpsc::channel();
+    let mut ended = thread::scope(|scope| {
+        for target in 0..targets.len() {
+            let (ping_along, tell) = (&ping_along, tell.clone());
             scope.spawn(move || {
-                let _pinging = pinging;
-                ping_along(target)
-            })
-        });
-        drop(pinging);
-        look();
-        while pings_done.recv_timeout(LOOK_EVERY) == Err(RecvTimeoutError::Timeout) {
-            look();
+                if let Err(e) = ping_along(target, &tell) {
+                    let _ = tell.send(Err(e));
+                }
+            });
         }
-        look();
-        threads.map(|thread| thread.join().expect("the ping threads do not panic"))
-    });
+        drop(tell); // so that the channel closes with the last thread
 
-    if let Some(nearby) = &mut nearby {
-        // A network not heard again shows up in every later look.
-        nearby.away.sort_by(f32::total_cmp);
-        nearby.away.dedup();
+        let keep = |seen: &mut Recording, target: usize, ping| match target {
+            0 => seen.pings.push(ping),
+            n => seen.internet[n - 1].push(ping),
+        };
+        let (mut next_look, mut next_question) = (Duration::ZERO, SHORTEST);
+        let ended = loop {
+            let now = start.elapsed();
+            if now >= next_look {
+                next_look += LOOK_EVERY;
+                if let Some(ended) = look(&mut seen) {
+                    break Ok(ended);
+                }
+                // Right after a look, so that no scan is missing yet.
+                if now >= next_question {
+                    next_question += JUDGE_EVERY;
+                    if enough(&seen) {
+                        break Ok(Ended::Done);
+                    }
+                }
+            }
+            match heard.recv_timeout(next_look.saturating_sub(start.elapsed())) {
+                Ok(Ok((target, ping))) => {
+                    keep(&mut seen, target, ping);
+                    if !on_ping(target, ping) {
+                        break Ok(Ended::Early);
+                    }
+                }
+                Ok(Err(e)) => break Err(e),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break Ok(Ended::Done), // time is up
+            }
+        };
+        stop.store(true, Relaxed);
+        // Whatever is still under way gets its second.
+        for (target, ping) in heard.iter().flatten() {
+            keep(&mut seen, target, ping);
+        }
+        ended
+    })?;
+
+    if ended.cut_short().is_none() {
+        // For the last seconds, and a PC that slept until time was up.
+        ended = look(&mut seen).unwrap_or(ended);
     }
-    let events = log.events(id);
-    Ok(Recording {
-        pings: pings?,
-        internet: [cloudflare?, google?],
-        windows_scans: events
-            .iter()
-            .filter(|(_, e)| *e == Event::ScanFinished)
-            .map(|(at, _)| at.duration_since(start).as_secs_f32())
-            .collect(),
-        disconnected: events.iter().any(|(_, e)| *e == Event::Disconnected),
-        nearby,
-        list_error,
-        signal: signals
-            .iter()
-            .sum::<i32>()
-            .checked_div(signals.len() as i32),
-        mhz,
-        busy: (!loads.is_empty()).then(|| loads.iter().sum::<f32>() / loads.len() as f32),
-        settings,
-        traffic: traffic_before
-            .zip(traffic(adapter))
-            .map(|(before, after)| [0, 1].map(|way| after[way].saturating_sub(before[way]))),
-        power_saving: power_saving(),
-    })
+    if ended.cut_short().is_some() {
+        // At the last look, everything still was as it should be. A ping under
+        // way then may have been caught by what came next.
+        seen.cut(looked - TIMEOUT.as_secs_f32());
+    }
+    seen.ended = ended;
+    Ok(seen)
+}
+
+/// Keeps the PC from falling asleep for as long as it exists. The screen may
+/// still turn off, which doesn't bother the Wi-Fi.
+struct Awake;
+
+impl Awake {
+    fn keep() -> Self {
+        // SAFETY: only leaves a wish with Windows, on behalf of this thread.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        Awake
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: takes it back, on the same thread.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// Whether an access point (its address and channel in MHz) is another one, or
+/// changed its channel. A card may also hear one on the channel next to its own.
+fn has_moved(before: ([u8; 6], u32), now: ([u8; 6], u32)) -> bool {
+    before.0 != now.0 || before.1.abs_diff(now.1) > 30
+}
+
+/// Someone may plug in the PC or pull the plug during a check. What saved more
+/// power is what could cause lag.
+fn stronger(one: Option<PowerSaving>, other: Option<PowerSaving>) -> Option<PowerSaving> {
+    [one, other].into_iter().flatten().max_by_key(|p| p.level)
 }
 
 /// Whether Windows reaches the internet through this adapter.
 pub fn is_in_use(id: AdapterId) -> bool {
+    uses(id) == Some(true)
+}
+
+/// The same, or `None` if Windows doesn't reach the internet at all.
+fn uses(id: AdapterId) -> Option<bool> {
     // SAFETY: all-zero is a valid value for all three, and an IPv4 address is
     // filled in as such.
     unsafe {
@@ -164,7 +309,8 @@ pub fn is_in_use(id: AdapterId) -> bool {
         let mut route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
         let mut from: SOCKADDR_INET = std::mem::zeroed();
         let code = GetBestRoute2(null(), 0, null(), &to, 0, &mut route, &mut from);
-        code == NO_ERROR && luid(id).is_ok_and(|a| a.Value == route.InterfaceLuid.Value)
+        let through = |a: NET_LUID_LH| a.Value == route.InterfaceLuid.Value;
+        (code == NO_ERROR).then(|| luid(id).is_ok_and(through))
     }
 }
 
@@ -176,22 +322,18 @@ fn luid(id: AdapterId) -> Result<NET_LUID_LH, Error> {
     Ok(luid)
 }
 
-/// How many bytes the adapter has received and sent so far.
-fn traffic(adapter: NET_LUID_LH) -> Option<[u64; 2]> {
+/// What Windows counts for the adapter, and how fast its link is.
+fn counters(adapter: NET_LUID_LH) -> Option<MIB_IF_ROW2> {
     // SAFETY: all-zero is a valid value, and the adapter to look up is set.
     unsafe {
         let mut row: MIB_IF_ROW2 = std::mem::zeroed();
         row.InterfaceLuid = adapter;
-        (GetIfEntry2(&mut row) == NO_ERROR).then_some([row.InOctets, row.OutOctets])
+        (GetIfEntry2(&mut row) == NO_ERROR).then_some(row)
     }
 }
 
-/// What the power plan lets the Wi-Fi card do at the moment.
-fn power_saving() -> Option<PowerSaving> {
-    // "Wireless Adapter Settings" and in it "Power Saving Mode".
-    const GROUP: GUID = GUID::from_u128(0x19cbb8fa_5279_450e_9fac_8a3d5fedd0c1);
-    const SETTING: GUID = GUID::from_u128(0x12bbebe6_58d6_4636_95bb_3217ef867c1a);
-
+/// How much power the current plan saves there at the moment.
+fn power_saving([group, setting]: [GUID; 2]) -> Option<PowerSaving> {
     // SAFETY: every pointer is valid for its call, and the plan's GUID is
     // freed once, as documented.
     unsafe {
@@ -203,12 +345,23 @@ fn power_saving() -> Option<PowerSaving> {
         }
         let mut level = 0;
         let code = if on_battery {
-            PowerReadDCValueIndex(null_mut(), plan, &GROUP, &SETTING, &mut level)
+            PowerReadDCValueIndex(null_mut(), plan, &group, &setting, &mut level)
         } else {
-            PowerReadACValueIndex(null_mut(), plan, &GROUP, &SETTING, &mut level)
+            PowerReadACValueIndex(null_mut(), plan, &group, &setting, &mut level)
         };
         LocalFree(plan.cast());
-        (code == NO_ERROR).then_some(PowerSaving { level, on_battery })
+
+        // On PCs with Modern Standby, the power options leave out most settings.
+        let mut pc: SYSTEM_POWER_CAPABILITIES = std::mem::zeroed();
+        let modern_standby = GetPwrCapabilities(&mut pc) != 0 && pc.AoAc != 0;
+        let flags = PowerReadSettingAttributes(&group, &setting);
+        let listed = flags & POWER_ATTRIBUTE_HIDE == 0
+            && (!modern_standby || flags & POWER_ATTRIBUTE_SHOW_AOAC != 0);
+        (code == NO_ERROR).then_some(PowerSaving {
+            level,
+            on_battery,
+            listed,
+        })
     }
 }
 
@@ -370,17 +523,26 @@ impl Pinger {
         // SAFETY: made by `send` and freed only here, once Windows is done with
         // it. The reply is aligned, and zeroed if there was none.
         unsafe {
-            if !(*oldest).done {
+            if !(*oldest).done && (*oldest).since.elapsed() < 3 * TIMEOUT {
                 return None;
             }
             self.waiting.pop_front();
+            if !(*oldest).done {
+                // Windows forgot about it, and the others must not wait for
+                // it. It stays in memory, as Windows may still write to it.
+                let at = (*oldest).at;
+                return Some(Ping { at, ms: None });
+            }
             let mut ping = Box::from_raw(oldest);
             let reply = ping.reply.as_mut_ptr();
             let replies = IcmpParseReplies(reply.cast(), size_of::<[u64; 64]>() as u32);
-            let status = (*reply.cast::<ICMP_ECHO_REPLY>()).Status;
+            let reply = &*reply.cast::<ICMP_ECHO_REPLY>();
+            // On a busy PC, our time includes how long this thread had to wait
+            // its turn. The one that Windows takes doesn't, but has no decimals.
+            let ms = ping.took.min(reply.RoundTripTime as f32 + 1.0);
             Some(Ping {
                 at: ping.at,
-                ms: (replies > 0 && status == IP_SUCCESS).then_some(ping.took),
+                ms: (replies > 0 && reply.Status == IP_SUCCESS).then_some(ms),
             })
         }
     }
@@ -404,5 +566,35 @@ impl Drop for Pinger {
             IcmpCloseHandle(self.icmp);
             CloseHandle(self.timer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_another_access_point() {
+        let (one, other) = ([1; 6], [2; 6]);
+        assert!(!has_moved((one, 5200), (one, 5200)));
+        assert!(!has_moved((one, 2437), (one, 2442)), "heard next to it");
+        assert!(has_moved((one, 5200), (other, 5200)));
+        assert!(has_moved((one, 5200), (one, 5500)));
+    }
+
+    #[test]
+    fn remembers_what_saved_more_power() {
+        let saving = |level, on_battery| {
+            Some(PowerSaving {
+                level,
+                on_battery,
+                listed: true,
+            })
+        };
+        let (plugged_in, battery) = (saving(0, false), saving(2, true));
+        assert_eq!(stronger(plugged_in, battery), battery);
+        assert_eq!(stronger(battery, plugged_in), battery);
+        assert_eq!(stronger(None, plugged_in), plugged_in);
+        assert_eq!(stronger(None, None), None);
     }
 }

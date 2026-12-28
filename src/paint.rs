@@ -13,7 +13,6 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use lagnosis::lag::{Bar, Rating};
-use lagnosis::measure;
 use lagnosis::settings::Theme;
 
 use crate::icon::{self, covered, outside, Symbol};
@@ -574,6 +573,8 @@ pub struct Row {
     pub rating: Option<Rating>,
     pub numbers: String,
     pub bars: Vec<Bar>,
+    /// How many of them there is room for.
+    pub room: usize,
 }
 
 /// A card with a graph.
@@ -624,14 +625,14 @@ pub unsafe fn row(dc: HDC, area: &RECT, row: &Row) {
             ..inside
         };
         let (width, height) = size(&graph);
-        let seconds = measure::LENGTH.as_secs() as i32;
-        let x = |second: i32| graph.left + width * second / seconds;
-        for (second, bar) in (0..seconds).zip(&row.bars) {
+        let room = row.room.max(1) as i32;
+        let x = |place: i32| graph.left + width * place / room;
+        for (place, bar) in (0..room).zip(&row.bars) {
             let tall = (LATE_AT * bar.height.powf(0.66) * height as f32) as i32;
             let area = RECT {
-                left: x(second),
+                left: x(place),
                 top: graph.bottom - tall.clamp(s(2), height),
-                right: x(second + 1) - s(1),
+                right: x(place + 1) - s(1),
                 bottom: graph.bottom,
             };
             fill(dc, &area, Tone::of(bar).colour(&p));
@@ -650,10 +651,9 @@ pub unsafe fn row(dc: HDC, area: &RECT, row: &Row) {
 }
 
 /// Says what the colours in the graphs stand for: quick, late and lost replies,
-/// and those that don't count.
-pub unsafe fn legend(dc: HDC, area: &RECT, names: &str) {
-    const BARS: &str = "slowest reply each second";
-
+/// and those that don't count. What follows after these four says how long a bar
+/// is.
+pub unsafe fn legend(dc: HDC, area: &RECT, text: &str) {
     let look = Look::get();
     let p = look.palette;
     let s = |n| look.scale(n);
@@ -661,7 +661,8 @@ pub unsafe fn legend(dc: HDC, area: &RECT, names: &str) {
         fill(dc, area, p.back);
         let mut rest = *area;
         let tones = [Tone::Quick, Tone::Late, Tone::Bad, Tone::Faint];
-        for (tone, name) in tones.into_iter().zip(names.split(", ")) {
+        let mut parts = text.split(", ");
+        for (tone, name) in tones.into_iter().zip(&mut parts) {
             let top = (area.top + area.bottom - s(8)) / 2 + s(1);
             let mark = RECT {
                 left: rest.left,
@@ -675,8 +676,9 @@ pub unsafe fn legend(dc: HDC, area: &RECT, names: &str) {
             write(dc, &rest, name, Font::Tiny, p.muted, DT_LEFT);
             rest.left += measure(dc, name, Font::Tiny) + s(11);
         }
-        if rest.left + measure(dc, BARS, Font::Tiny) <= rest.right {
-            write(dc, &rest, BARS, Font::Tiny, p.muted, DT_RIGHT);
+        let length = parts.next().unwrap_or_default();
+        if rest.left + measure(dc, length, Font::Tiny) <= rest.right {
+            write(dc, &rest, length, Font::Tiny, p.muted, DT_RIGHT);
         }
     });
 }
@@ -707,6 +709,8 @@ pub enum Kind {
     Main,
     /// Lies on a card.
     OnCard,
+    /// Lies on the card with the next step.
+    OnNext,
     Link,
 }
 
@@ -778,16 +782,17 @@ unsafe fn draw_button(dc: HDC, area: &RECT, text: &str, state: &State, kind: isi
     let look = Look::get();
     let p = look.palette;
     let s = |n| look.scale(n);
-    let main = kind == Kind::Main as isize;
-    let back = if kind == Kind::OnCard as isize {
-        p.card
+    let is = |other: Kind| kind == other as isize;
+    let main = is(Kind::Main);
+    let (back, line) = if is(Kind::OnNext) {
+        p.tint(p.accent)
     } else {
-        p.back
+        (if is(Kind::OnCard) { p.card } else { p.back }, p.line)
     };
-    let (colour, on_it, line, font) = if main {
-        (p.accent, p.on_accent, p.accent, Font::Bold)
+    let (colour, on_it, font) = if main {
+        (p.accent, p.on_accent, Font::Bold)
     } else {
-        (p.card, p.strong, p.line, Font::Normal)
+        (p.card, p.strong, Font::Normal)
     };
     let colour = match state {
         _ if p.contrast => colour,

@@ -1,6 +1,6 @@
 [package]
 name = "lagnosis"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Diagnoses Wi-Fi lag and ping spikes on Windows"
 repository = "https://github.com/petchvm/lagnosis"
@@ -26,6 +26,7 @@ features = [
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",

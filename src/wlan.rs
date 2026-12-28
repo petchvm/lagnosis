@@ -98,6 +98,7 @@ impl Client {
                     (*own).ulIeSize as usize,
                 );
                 Sighting {
+                    router,
                     far: entries
                         .filter(|e| is_far((**e).ulChCenterFrequency, (*own).ulChCenterFrequency))
                         .map(|e| system_time((*e).ullHostTimestamp))
@@ -150,6 +151,8 @@ impl Client {
 
 /// One look at the list of nearby networks.
 pub struct Sighting {
+    /// The address of the access point that the card is connected to.
+    pub router: [u8; 6],
     /// When each network far from our own channel was last heard.
     pub far: Vec<SystemTime>,
     pub router_uses_80211k: bool,
@@ -289,7 +292,12 @@ unsafe extern "system" fn log_event(data: *mut L2_NOTIFICATION_DATA, events: *mu
     let (data, events) = unsafe { (&*data, &*events.cast::<Events>()) };
     let event = match data.NotificationCode as WLAN_NOTIFICATION_ACM {
         c if c == wlan_notification_acm_scan_complete => Event::ScanFinished,
-        c if c == wlan_notification_acm_disconnected => Event::Disconnected,
+        // An adapter that is pulled out or turned off is gone just the same.
+        c if c == wlan_notification_acm_disconnected
+            || c == wlan_notification_acm_interface_removal =>
+        {
+            Event::Disconnected
+        }
         _ => return,
     };
     let id = AdapterId(to_u128(&data.InterfaceGuid));

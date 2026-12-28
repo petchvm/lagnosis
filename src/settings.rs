@@ -1,11 +1,12 @@
 //! Remembers choices under HKEY_CURRENT_USER.
 
 use std::path::Path;
-use std::ptr::null_mut;
 
 use windows_sys::Win32::System::Registry::*;
 
 use crate::engine::{Choices, Error};
+use crate::registry::{read_number, read_string, wide, write};
+use crate::wlan::check;
 
 const APP_KEY: &str = r"Software\Lagnosis";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -42,7 +43,7 @@ impl Theme {
 
 /// Whether Windows is set to show apps in dark mode.
 pub fn windows_is_dark() -> bool {
-    read_number(COLOURS_KEY, "AppsUseLightTheme") == Some(0)
+    read_number(HKEY_CURRENT_USER, COLOURS_KEY, "AppsUseLightTheme") == Some(0)
 }
 
 pub struct Store {
@@ -73,7 +74,7 @@ impl Store {
                 enable_streaming_mode: flag("EnableStreamingMode", d.choices.enable_streaming_mode),
             },
             start_minimized: flag("StartMinimized", d.start_minimized),
-            theme: read_number(&self.app_key, "Theme")
+            theme: read_number(HKEY_CURRENT_USER, &self.app_key, "Theme")
                 .and_then(|n| Theme::ALL.get(n as usize).copied())
                 .unwrap_or(d.theme),
         }
@@ -99,13 +100,15 @@ impl Store {
 
     /// Whether Windows starts this very copy of the program at sign-in.
     pub fn starts_with_windows(&self, exe: &Path) -> bool {
-        read_string(&self.run_key, RUN_VALUE).is_some_and(|v| v.eq_ignore_ascii_case(&command(exe)))
+        read_string(HKEY_CURRENT_USER, &self.run_key, RUN_VALUE)
+            .is_some_and(|v| v.eq_ignore_ascii_case(&command(exe)))
     }
 
     pub fn set_starts_with_windows(&self, exe: &Path, on: bool) -> Result<(), Error> {
         if on {
             let value = wide(&command(exe));
             write(
+                HKEY_CURRENT_USER,
                 &self.run_key,
                 RUN_VALUE,
                 REG_SZ,
@@ -128,7 +131,7 @@ impl Store {
     }
 
     fn flag(&self, name: &str) -> Option<bool> {
-        read_number(&self.app_key, name).map(|n| n != 0)
+        read_number(HKEY_CURRENT_USER, &self.app_key, name).map(|n| n != 0)
     }
 
     fn set_flag(&self, name: &str, on: bool) -> Result<(), Error> {
@@ -136,79 +139,19 @@ impl Store {
     }
 
     fn set_number(&self, name: &str, value: u32) -> Result<(), Error> {
-        write(&self.app_key, name, REG_DWORD, (&raw const value).cast(), 4)
+        write(
+            HKEY_CURRENT_USER,
+            &self.app_key,
+            name,
+            REG_DWORD,
+            (&raw const value).cast(),
+            4,
+        )
     }
 }
 
 fn command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
-}
-
-fn read_number(key: &str, name: &str) -> Option<u32> {
-    let (mut value, mut size) = (0u32, 4u32);
-    // SAFETY: RRF_RT_REG_DWORD limits the write to the 4 bytes of `value`.
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(key).as_ptr(),
-            wide(name).as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&raw mut value).cast(),
-            &mut size,
-        )
-    };
-    (code == 0).then_some(value)
-}
-
-fn read_string(key: &str, name: &str) -> Option<String> {
-    let mut buffer = [0u16; 1024];
-    let mut size = size_of_val(&buffer) as u32;
-    // SAFETY: `size` is the buffer's real size in bytes; Windows guarantees
-    // NUL termination for RRF_RT_REG_SZ.
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(key).as_ptr(),
-            wide(name).as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    (code == 0).then(|| {
-        let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
-        String::from_utf16_lossy(&buffer[..len])
-    })
-}
-
-/// Creates the key if needed.
-fn write(key: &str, name: &str, kind: u32, data: *const u8, size: usize) -> Result<(), Error> {
-    // SAFETY: callers pass a pointer to `size` readable bytes.
-    let code = unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(key).as_ptr(),
-            wide(name).as_ptr(),
-            kind,
-            data.cast(),
-            size as u32,
-        )
-    };
-    check("RegSetKeyValueW", code)
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-fn check(call: &'static str, code: u32) -> Result<(), Error> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Error { call, code })
-    }
 }
 
 #[cfg(test)]
