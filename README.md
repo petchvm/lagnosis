@@ -9,6 +9,8 @@ Finds out why your Wi-Fi lags, and tells you what to try next.
 <a href="https://github.com/petchvm/lagnosis/releases/latest/download/Lagnosis.exe"><img src="docs/download.png" alt="Download for Windows" height="56"></a><br>
 <sub>64-bit Windows 10 or 11, under 1 MB, no installer</sub>
 
+<img src="docs/demo.webp" alt="A check with simulated lag, sped up: Windows is the problem, Fix it stops its scans, and the second check comes out good. In dark mode." width="360">
+
 <img src="docs/start.png" alt="Before a check, with a single button. In light mode." width="30%">&nbsp;&nbsp;
 <img src="docs/result.png" alt="The result: Windows is the problem, with a next step and a graph each for Wi-Fi and internet. In dark mode." width="30%">&nbsp;&nbsp;
 <img src="docs/fixed.png" alt="The check after the fix: Your connection is good, and that lag is gone. In the Gruvbox light theme." width="30%">
